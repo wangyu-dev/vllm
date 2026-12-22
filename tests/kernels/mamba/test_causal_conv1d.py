@@ -489,3 +489,140 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+@pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("width", [4, 7])
+@pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="valid_query_lens is implemented in the Triton causal_conv1d_fn kernel.",
+)
+def test_causal_conv1d_fn_valid_query_lens(width, itype):
+    """valid_query_lens clamps conv_state updates across all STEP 2 branches."""
+    device = DEVICE
+    rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (1e-2, 5e-2)
+    set_random_seed(0)
+
+    dim = 64
+    state_len = width - 1
+    physical_seqlen = 16
+    # Cover all 3 STEP 2 branches and out-of-range clamping:
+    # - state_seqlen >= state_len (10, 16, clamped >16)
+    # - 0 < state_seqlen < state_len (2 with init=True and init=False)
+    # - state_seqlen == 0 (0 with init=True and init=False, clamped <0)
+    valid_lens_list = [10, 2, 2, 0, 0, 16, 25, -4]
+    has_init_list = [True, True, False, True, False, False, True, True]
+    batch_size = len(valid_lens_list)
+    total_tokens = batch_size * physical_seqlen
+    total_entries = batch_size * 4
+
+    x = torch.randn(total_tokens, dim, device=device, dtype=itype).transpose(0, 1)
+    # Put large noise in padded tails to ensure conv_state never reads them.
+    for i, vlen in enumerate(valid_lens_list):
+        clamped = max(0, min(vlen, physical_seqlen))
+        start = i * physical_seqlen
+        if clamped < physical_seqlen:
+            x[:, start + clamped : start + physical_seqlen] = 100.0 + i
+
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype)
+    query_start_loc = (
+        torch.arange(0, batch_size + 1, dtype=torch.int32, device=device)
+        * physical_seqlen
+    )
+    valid_query_lens = torch.tensor(valid_lens_list, dtype=torch.int32, device=device)
+    has_initial_state = torch.tensor(has_init_list, dtype=torch.bool, device=device)
+    state_indices = (
+        torch.randperm(total_entries - 1, dtype=torch.int32, device=device)[:batch_size]
+        + 1
+    )
+
+    conv_states = torch.randn(
+        total_entries, state_len, dim, device=device, dtype=itype
+    ).transpose(1, 2)
+    init_states_snapshot = conv_states.clone()
+
+    out = causal_conv1d_fn(
+        x.clone(),
+        weight,
+        bias=bias,
+        conv_states=conv_states,
+        query_start_loc=query_start_loc,
+        cache_indices=state_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        valid_query_lens=valid_query_lens,
+    )
+
+    for i, (vlen, has_init) in enumerate(zip(valid_lens_list, has_init_list)):
+        clamped = max(0, min(vlen, physical_seqlen))
+        slot = int(state_indices[i])
+        start = i * physical_seqlen
+        if clamped == 0:
+            expected_state = (
+                init_states_snapshot[slot]
+                if has_init
+                else torch.zeros_like(conv_states[slot])
+            )
+            assert torch.allclose(
+                conv_states[slot], expected_state, rtol=rtol, atol=atol
+            )
+            continue
+
+        x_valid = x[:, start : start + clamped].unsqueeze(0)
+        init_state = init_states_snapshot[slot].unsqueeze(0) if has_init else None
+        out_ref, state_ref = causal_conv1d_ref(
+            x_valid,
+            weight,
+            bias,
+            initial_states=init_state,
+            return_final_states=True,
+            activation="silu",
+        )
+        assert torch.allclose(
+            out[:, start : start + clamped],
+            out_ref.squeeze(0),
+            rtol=rtol,
+            atol=atol,
+        )
+        assert torch.allclose(
+            conv_states[slot],
+            state_ref.squeeze(0),
+            rtol=rtol,
+            atol=atol,
+        )
+
+
+@pytest.mark.skipif(
+    current_platform.is_cpu(),
+    reason="valid_query_lens validation lives in the Triton causal_conv1d_fn wrapper.",
+)
+def test_causal_conv1d_fn_valid_query_lens_validation():
+    device = DEVICE
+    dim, width = 16, 4
+    x = torch.randn(8, dim, device=device, dtype=torch.bfloat16).transpose(0, 1)
+    weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
+    conv_states = torch.zeros(
+        3, width - 1, dim, device=device, dtype=torch.bfloat16
+    ).transpose(1, 2)
+    query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+
+    with pytest.raises(ValueError, match="valid_query_lens must have shape"):
+        causal_conv1d_fn(
+            x.clone(),
+            weight,
+            bias=None,
+            conv_states=conv_states,
+            query_start_loc=query_start_loc,
+            valid_query_lens=torch.tensor([4], dtype=torch.int32, device=device),
+        )
+
+    with pytest.raises(ValueError, match="same device"):
+        causal_conv1d_fn(
+            x.clone(),
+            weight,
+            bias=None,
+            conv_states=conv_states,
+            query_start_loc=query_start_loc,
+            valid_query_lens=torch.tensor([4, 4], dtype=torch.int32, device="cpu"),
+        )

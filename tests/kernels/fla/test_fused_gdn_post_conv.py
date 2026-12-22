@@ -581,3 +581,241 @@ def test_fused_post_conv_gating_matches_prep_bitwise(beta_scale: float) -> None:
 
     torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
     torch.testing.assert_close(beta, beta_ref, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("valid_len", [0, 37, 64, 130, 160])
+@pytest.mark.parametrize("apply_l2norm", [True, False])
+@pytest.mark.parametrize("output_g_exp", [False, True])
+@pytest.mark.parametrize("beta_scale", [1.0, 2.0])
+def test_fused_post_conv_prep_and_gating_valid_query_lens_1d(
+    valid_len: int, apply_l2norm: bool, output_g_exp: bool, beta_scale: float
+) -> None:
+    """1D padded batch zeros q/k/v/beta and sets neutral g on padded suffix."""
+    torch.manual_seed(0)
+    device = "cuda"
+    L = 160  # > BLOCK_T (64)
+    H, HV, K, V = 4, 8, 64, 64
+    qkv_dim = 2 * H * K + HV * V
+
+    conv_output = torch.randn(L, qkv_dim, dtype=torch.bfloat16, device=device)
+    a = torch.randn(L, HV, dtype=torch.bfloat16, device=device)
+    b = torch.randn(L, HV, dtype=torch.bfloat16, device=device)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device) - 2.0
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device) * 0.1
+
+    # Inject garbage (NaN / Inf) in padded tail to confirm masked loads ignore it.
+    if valid_len < L:
+        conv_output[valid_len:] = float("nan")
+        a[valid_len:] = float("inf")
+        b[valid_len:] = float("-inf")
+
+    valid_query_lens = torch.tensor([valid_len], dtype=torch.int32, device=device)
+    q, k, v, g, beta = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        apply_l2norm=apply_l2norm,
+        output_g_exp=output_g_exp,
+        beta_scale=beta_scale,
+        valid_query_lens=valid_query_lens,
+    )
+
+    if valid_len > 0:
+        ref_q, ref_k, ref_v, ref_g, ref_beta = reference_post_conv(
+            conv_output[:valid_len],
+            a[:valid_len],
+            b[:valid_len],
+            A_log,
+            dt_bias,
+            H,
+            K,
+            V,
+            apply_l2norm=apply_l2norm,
+            output_g_exp=output_g_exp,
+            beta_scale=beta_scale,
+        )
+        atol_qk = 1e-2 if apply_l2norm else 1e-3
+        torch.testing.assert_close(q[:valid_len], ref_q, atol=atol_qk, rtol=atol_qk)
+        torch.testing.assert_close(k[:valid_len], ref_k, atol=atol_qk, rtol=atol_qk)
+        torch.testing.assert_close(v[:valid_len], ref_v, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(g[:valid_len], ref_g, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(beta[:valid_len], ref_beta, atol=1e-4, rtol=1e-4)
+
+    if valid_len < L:
+        expected_pad_g = 1.0 if output_g_exp else 0.0
+        assert (q[valid_len:] == 0).all()
+        assert (k[valid_len:] == 0).all()
+        assert (v[valid_len:] == 0).all()
+        assert (g[valid_len:] == expected_pad_g).all()
+        assert (beta[valid_len:] == 0).all()
+
+    if not output_g_exp:
+        g_only, beta_only = fused_post_conv_gating(
+            a,
+            b,
+            A_log,
+            dt_bias,
+            beta_scale=beta_scale,
+            valid_query_lens=valid_query_lens,
+        )
+        torch.testing.assert_close(g_only, g, rtol=0, atol=0)
+        torch.testing.assert_close(beta_only, beta, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("apply_l2norm", [True, False])
+@pytest.mark.parametrize("output_g_exp", [False, True])
+def test_fused_post_conv_prep_and_gating_valid_query_lens_2d(
+    apply_l2norm: bool, output_g_exp: bool
+) -> None:
+    """2D uniform-row padded batch masks per-row tails independently."""
+    torch.manual_seed(1)
+    device = "cuda"
+    row_length = 96
+    raw_valid_lens = [-2, 0, 17, 64, 96, 120]
+    num_rows = len(raw_valid_lens)
+    L = num_rows * row_length
+    H, HV, K, V = 4, 8, 64, 64
+    qkv_dim = 2 * H * K + HV * V
+
+    conv_output = torch.randn(L, qkv_dim, dtype=torch.bfloat16, device=device)
+    a = torch.randn(L, HV, dtype=torch.bfloat16, device=device)
+    b = torch.randn(L, HV, dtype=torch.bfloat16, device=device)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device) - 2.0
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device) * 0.1
+
+    for r, raw_len in enumerate(raw_valid_lens):
+        clamped = max(0, min(raw_len, row_length))
+        start = r * row_length
+        if clamped < row_length:
+            conv_output[start + clamped : start + row_length] = float("nan")
+            a[start + clamped : start + row_length] = float("inf")
+            b[start + clamped : start + row_length] = float("-inf")
+
+    valid_query_lens = torch.tensor(raw_valid_lens, dtype=torch.int32, device=device)
+    q, k, v, g, beta = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        apply_l2norm=apply_l2norm,
+        output_g_exp=output_g_exp,
+        beta_scale=2.0,
+        valid_query_lens=valid_query_lens,
+        physical_row_length=row_length,
+    )
+
+    expected_pad_g = 1.0 if output_g_exp else 0.0
+    atol_qk = 1e-2 if apply_l2norm else 1e-3
+    for r, raw_len in enumerate(raw_valid_lens):
+        clamped = max(0, min(raw_len, row_length))
+        start = r * row_length
+        if clamped > 0:
+            ref_q, ref_k, ref_v, ref_g, ref_beta = reference_post_conv(
+                conv_output[start : start + clamped],
+                a[start : start + clamped],
+                b[start : start + clamped],
+                A_log,
+                dt_bias,
+                H,
+                K,
+                V,
+                apply_l2norm=apply_l2norm,
+                output_g_exp=output_g_exp,
+                beta_scale=2.0,
+            )
+            torch.testing.assert_close(
+                q[start : start + clamped], ref_q, atol=atol_qk, rtol=atol_qk
+            )
+            torch.testing.assert_close(
+                k[start : start + clamped], ref_k, atol=atol_qk, rtol=atol_qk
+            )
+            torch.testing.assert_close(
+                v[start : start + clamped], ref_v, atol=1e-3, rtol=1e-3
+            )
+            torch.testing.assert_close(
+                g[start : start + clamped], ref_g, atol=1e-4, rtol=1e-4
+            )
+            torch.testing.assert_close(
+                beta[start : start + clamped], ref_beta, atol=1e-4, rtol=1e-4
+            )
+        if clamped < row_length:
+            assert (q[start + clamped : start + row_length] == 0).all()
+            assert (k[start + clamped : start + row_length] == 0).all()
+            assert (v[start + clamped : start + row_length] == 0).all()
+            assert (g[start + clamped : start + row_length] == expected_pad_g).all()
+            assert (beta[start + clamped : start + row_length] == 0).all()
+
+    if not output_g_exp:
+        g_only, beta_only = fused_post_conv_gating(
+            a,
+            b,
+            A_log,
+            dt_bias,
+            beta_scale=2.0,
+            valid_query_lens=valid_query_lens,
+            physical_row_length=row_length,
+        )
+        torch.testing.assert_close(g_only, g, rtol=0, atol=0)
+        torch.testing.assert_close(beta_only, beta, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_fused_post_conv_valid_query_lens_validation() -> None:
+    device = "cuda"
+    H, HV, K, V = 2, 4, 64, 64
+    qkv_dim = 2 * H * K + HV * V
+    L = 128
+    conv_output = torch.zeros(L, qkv_dim, dtype=torch.bfloat16, device=device)
+    a = torch.zeros(L, HV, dtype=torch.bfloat16, device=device)
+    b = torch.zeros(L, HV, dtype=torch.bfloat16, device=device)
+    A_log = torch.zeros(HV, dtype=torch.float32, device=device)
+    dt_bias = torch.zeros(HV, dtype=torch.float32, device=device)
+
+    def call_prep(valid_query_lens, physical_row_length=None, empty=False):
+        sl = slice(0, 0) if empty else slice(None)
+        return fused_post_conv_prep(
+            conv_output[sl],
+            a[sl],
+            b[sl],
+            A_log,
+            dt_bias,
+            num_k_heads=H,
+            head_k_dim=K,
+            head_v_dim=V,
+            valid_query_lens=valid_query_lens,
+            physical_row_length=physical_row_length,
+        )
+
+    def call_gating(valid_query_lens, physical_row_length=None, empty=False):
+        sl = slice(0, 0) if empty else slice(None)
+        return fused_post_conv_gating(
+            a[sl],
+            b[sl],
+            A_log,
+            dt_bias,
+            valid_query_lens=valid_query_lens,
+            physical_row_length=physical_row_length,
+        )
+
+    for fn in (call_prep, call_gating):
+        with pytest.raises(ValueError, match="must be positive and divide"):
+            fn(torch.tensor([10, 10], dtype=torch.int32, device=device), 50)
+        with pytest.raises(ValueError, match="must be positive and divide"):
+            fn(torch.tensor([10], dtype=torch.int32, device=device), 0)
+        with pytest.raises(ValueError, match="must be positive"):
+            fn(torch.empty(0, dtype=torch.int32, device=device), 0, empty=True)
+        with pytest.raises(ValueError, match="valid_query_lens must have shape"):
+            fn(torch.tensor([64], dtype=torch.int32, device=device), 64)
+        with pytest.raises(ValueError, match="same device"):
+            fn(torch.tensor([64, 64], dtype=torch.int32, device="cpu"), 64)

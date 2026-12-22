@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -1533,3 +1535,298 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def test_model_fullgraph_retains_capture_inputs_until_release(monkeypatch):
+    """FULL capture keeps capture-time inputs/metadata alive until release_graphs()."""
+    num_tokens = 4
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "set_forward_context", lambda *a, **kw: nullcontext()
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "has_compiled_submodule", lambda model: True
+    )
+
+    created_meta_refs: dict[bool, list[weakref.ReferenceType]] = {
+        True: [],
+        False: [],
+    }
+
+    def fake_prepare_inputs_to_capture(*args, **kwargs):
+        is_full = bool(kwargs["full_cudagraph"])
+        meta_tensor = torch.zeros(num_tokens)
+        slot_tensor = torch.zeros(1, num_tokens, dtype=torch.int64)
+        created_meta_refs[is_full].append(weakref.ref(meta_tensor))
+        return {"layer": meta_tensor}, slot_tensor
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "prepare_inputs_to_capture", fake_prepare_inputs_to_capture
+    )
+
+    vllm_config = _create_vllm_config()
+    vllm_config.compilation_config.mode = CompilationMode.NONE
+    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    vllm_config.model_config.supports_multimodal_inputs = False
+    vllm_config.model_config.enable_prompt_embeds = False
+
+    manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        vllm_config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+        {1: num_tokens},
+    )
+    full_desc = BatchExecutionDescriptor(
+        CUDAGraphMode.FULL, num_tokens, num_tokens, uniform_token_count=1
+    )
+    pw_desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, num_tokens, None)
+    manager._capture_descs = {
+        CUDAGraphMode.FULL: [full_desc],
+        CUDAGraphMode.PIECEWISE: [pw_desc],
+    }
+
+    model_state = SimpleNamespace(
+        dummy_inputs_embeds=lambda n: None,
+        prepare_dummy_inputs=lambda nr, nt: {},
+        full_graph_returns_outputs=lambda: False,
+    )
+
+    class _Model:
+        def __call__(self, **kwargs):
+            return torch.zeros(num_tokens, 8)
+
+        def modules(self):
+            return ()
+
+    with (
+        patch.object(
+            gpu_cudagraph_utils, "graph_capture", return_value=nullcontext(MagicMock())
+        ),
+        patch.object(gpu_cudagraph_utils, "current_stream", MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", MagicMock()),
+        patch.object(torch.cuda, "CUDAGraph"),
+        patch.object(torch.cuda, "graph", return_value=nullcontext()),
+        patch.object(manager, "run_pw_graph", return_value=torch.zeros(num_tokens, 8)),
+    ):
+        manager.capture(
+            _Model(),
+            model_state,
+            InputBuffers(num_tokens, num_tokens, torch.device("cpu")),
+            None,
+            MagicMock(),
+            [],
+            KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        )
+
+    gc.collect()
+    # Warmed FULL descriptor prepares twice: warmup is overwritten by final capture.
+    assert len(created_meta_refs[True]) == 2
+    assert created_meta_refs[True][0]() is None
+    assert created_meta_refs[True][1]() is not None
+    assert full_desc in manager._fullgraph_capture_inputs
+
+    # PIECEWISE capture does not retain capture inputs.
+    assert len(created_meta_refs[False]) == 1
+    assert created_meta_refs[False][0]() is None
+    assert pw_desc not in manager._fullgraph_capture_inputs
+
+    manager.release_graphs()
+    gc.collect()
+    assert manager._fullgraph_capture_inputs == {}
+    assert created_meta_refs[True][1]() is None
+
+
+def test_model_dbo_fullgraph_retains_ubatch_state_until_release(monkeypatch):
+    """DBO FULL capture retains ubatch_state until release_graphs()."""
+    num_tokens = 4
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "set_dcp_capture_context", lambda *a, **kw: None
+    )
+
+    class _UBatchState:
+        def __init__(self):
+            self.forward_contexts = [SimpleNamespace(cudagraph_runtime_mode=None)]
+
+    ubatch_refs: list[weakref.ReferenceType] = []
+
+    class _UBatchRunner:
+        def prepare(self, *args, **kwargs):
+            state = _UBatchState()
+            ubatch_refs.append(weakref.ref(state))
+            return state
+
+        def begin_capturable_run(self, *args, **kwargs):
+            return lambda: torch.zeros(num_tokens, 8)
+
+        def capture_stream(self):
+            return MagicMock()
+
+        def abort_pending_run(self):
+            pass
+
+    vllm_config = _create_vllm_config()
+    vllm_config.compilation_config.mode = CompilationMode.NONE
+    vllm_config.model_config.supports_multimodal_inputs = False
+    vllm_config.model_config.enable_prompt_embeds = False
+
+    manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        vllm_config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL,
+        {1: num_tokens},
+        ubatch_runner=_UBatchRunner(),
+    )
+    desc = BatchExecutionDescriptor(
+        CUDAGraphMode.FULL,
+        num_tokens,
+        num_tokens,
+        uniform_token_count=1,
+        num_ubatches=2,
+    )
+    manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+
+    model_state = SimpleNamespace(
+        dummy_inputs_embeds=lambda n: None,
+        prepare_dummy_inputs=lambda nr, nt: {},
+        full_graph_returns_outputs=lambda: False,
+    )
+    block_tables = MagicMock()
+    block_tables.get_dummy_block_tables.return_value = ()
+    block_tables.get_dummy_slot_mappings.return_value = torch.zeros(
+        1, num_tokens, dtype=torch.int64
+    )
+
+    with (
+        patch.object(
+            gpu_cudagraph_utils, "graph_capture", return_value=nullcontext(MagicMock())
+        ),
+        patch.object(gpu_cudagraph_utils, "current_stream", MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", MagicMock()),
+        patch.object(torch.cuda, "CUDAGraph"),
+        patch.object(torch.cuda, "graph", return_value=nullcontext()),
+    ):
+        manager.capture(
+            MagicMock(),
+            model_state,
+            InputBuffers(num_tokens, num_tokens, torch.device("cpu")),
+            None,
+            block_tables,
+            [],
+            KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        )
+
+    gc.collect()
+    assert len(ubatch_refs) == 2
+    assert ubatch_refs[0]() is None
+    assert ubatch_refs[1]() is not None
+    assert desc in manager._fullgraph_capture_inputs
+
+    manager.release_graphs()
+    gc.collect()
+    assert manager._fullgraph_capture_inputs == {}
+    assert ubatch_refs[1]() is None
+
+
+def test_speculator_fullgraph_retains_capture_inputs_until_release(monkeypatch):
+    """Speculator FULL capture keeps metadata/slots alive until release_graphs()."""
+    num_tokens = 4
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    created_meta_refs: dict[bool, list[weakref.ReferenceType]] = {
+        True: [],
+        False: [],
+    }
+
+    def fake_prepare_inputs_to_capture(*args, **kwargs):
+        is_full = bool(kwargs["full_cudagraph"])
+        meta_tensor = torch.zeros(num_tokens)
+        slot_tensor = torch.zeros(1, num_tokens, dtype=torch.int64)
+        created_meta_refs[is_full].append(weakref.ref(meta_tensor))
+        return {"layer": meta_tensor}, slot_tensor
+
+    monkeypatch.setattr(
+        spec_cudagraph_utils,
+        "prepare_inputs_to_capture",
+        fake_prepare_inputs_to_capture,
+    )
+
+    vllm_config = _create_vllm_config()
+    vllm_config.compilation_config.mode = CompilationMode.NONE
+    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    vllm_config.num_spec_tokens_for_verification = 0
+
+    manager = SpeculatorCudaGraphManager(
+        vllm_config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+        {1: num_tokens},
+    )
+    full_desc = BatchExecutionDescriptor(
+        CUDAGraphMode.FULL, num_tokens, num_tokens, uniform_token_count=1
+    )
+    pw_desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, num_tokens, None)
+    manager._capture_descs = {
+        CUDAGraphMode.FULL: [full_desc],
+        CUDAGraphMode.PIECEWISE: [pw_desc],
+    }
+
+    with (
+        patch.object(
+            gpu_cudagraph_utils, "graph_capture", return_value=nullcontext(MagicMock())
+        ),
+        patch.object(gpu_cudagraph_utils, "current_stream", MagicMock()),
+        patch.object(gpu_cudagraph_utils, "get_offloader", MagicMock()),
+        patch.object(torch.cuda, "CUDAGraph"),
+        patch.object(torch.cuda, "graph", return_value=nullcontext()),
+    ):
+        manager.capture(
+            lambda *a, **kw: None,
+            MagicMock(),
+            InputBuffers(num_tokens, num_tokens, torch.device("cpu")),
+            MagicMock(),
+            [],
+            KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        )
+
+    gc.collect()
+    assert len(created_meta_refs[True]) == 2
+    assert created_meta_refs[True][0]() is None
+    assert created_meta_refs[True][1]() is not None
+    assert full_desc in manager._fullgraph_capture_inputs
+
+    assert len(created_meta_refs[False]) == 1
+    assert created_meta_refs[False][0]() is None
+    assert pw_desc not in manager._fullgraph_capture_inputs
+
+    manager.release_graphs()
+    gc.collect()
+    assert manager._fullgraph_capture_inputs == {}
+    assert created_meta_refs[True][1]() is None

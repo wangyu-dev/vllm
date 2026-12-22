@@ -151,3 +151,206 @@ def test_offset_checkpoint_metadata_reuses_warmed_kernel(monkeypatch):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(snapshots, expected_snapshot, atol=0, rtol=0)
     assert "chunk_gated_delta_rule_fwd_kernel_h_blockdim64" not in compiled
+
+
+def test_chunk_gated_delta_rule_valid_query_lens_varlen() -> None:
+    """Varlen padded rows match unpadded reference and respect valid_T bounds."""
+    torch.set_default_device(current_platform.device_type)
+    set_random_seed(0)
+
+    t_row = 192  # 3 chunks of 64
+    raw_valid_lens = [0, 13, 64, 75, 128, 130, 192, 250, -5]
+    num_seqs = len(raw_valid_lens)
+    total_tokens = num_seqs * t_row
+
+    q, k = (
+        F.normalize(
+            torch.randn(1, total_tokens, NUM_K_HEADS, HEAD_DIM), dim=-1
+        ).bfloat16()
+        for _ in range(2)
+    )
+    v = torch.randn(1, total_tokens, NUM_V_HEADS, HEAD_DIM).bfloat16()
+    g = F.logsigmoid(torch.randn(1, total_tokens, NUM_V_HEADS))
+    beta = torch.sigmoid(torch.randn(1, total_tokens, NUM_V_HEADS))
+
+    # Contract: padded positions in q, k, v, beta, and raw g are zeroed.
+    for i, raw_len in enumerate(raw_valid_lens):
+        clamped = max(0, min(raw_len, t_row))
+        start = i * t_row
+        if clamped < t_row:
+            q[:, start + clamped : start + t_row].zero_()
+            k[:, start + clamped : start + t_row].zero_()
+            v[:, start + clamped : start + t_row].zero_()
+            g[:, start + clamped : start + t_row].zero_()
+            beta[:, start + clamped : start + t_row].zero_()
+
+    initial_state = 0.1 * torch.randn(num_seqs, NUM_V_HEADS, HEAD_DIM, HEAD_DIM)
+    cu_seqlens = torch.arange(0, num_seqs + 1, dtype=torch.int32) * t_row
+    valid_query_lens = torch.tensor(raw_valid_lens, dtype=torch.int32)
+
+    # Verify checkpoint offsets strictly below valid_T:
+    # seq 2 has valid_len=64 with offset=64 -> must NOT store;
+    # seq 3 has valid_len=75 with offset=64 -> MUST store;
+    # seq 5 has valid_len=130 with offset=128 -> MUST store.
+    checkpoint_offsets = torch.tensor(
+        [64, 64, 64, 64, 128, 128, 128, 64, 64], dtype=torch.int32
+    )
+    snapshots = torch.full_like(initial_state, 7.0)
+
+    o, final_state = chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        checkpoint_state=snapshots,
+        checkpoint_offsets=checkpoint_offsets,
+        valid_query_lens=valid_query_lens,
+    )
+
+    stored_indices = {3, 5, 6, 7}
+    for i, raw_len in enumerate(raw_valid_lens):
+        clamped = max(0, min(raw_len, t_row))
+        start = i * t_row
+        if clamped == 0:
+            torch.testing.assert_close(
+                final_state[i], initial_state[i], atol=0, rtol=0
+            )
+            assert (o[:, start : start + t_row] == 0).all()
+            assert (snapshots[i] == 7.0).all()
+            continue
+
+        ref_o, ref_state = _run(
+            (
+                q[:, start : start + clamped].contiguous(),
+                k[:, start : start + clamped].contiguous(),
+                v[:, start : start + clamped].contiguous(),
+                g[:, start : start + clamped].contiguous(),
+                beta[:, start : start + clamped].contiguous(),
+            ),
+            [clamped],
+            initial_state=initial_state[i : i + 1],
+        )
+        torch.testing.assert_close(
+            o[:, start : start + clamped], ref_o, atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(
+            final_state[i], ref_state[0], atol=1e-3, rtol=1e-3
+        )
+
+        # Full-padded tail chunks hit chunk_o's early-return zero store.
+        first_padded_chunk = ((clamped + 63) // 64) * 64
+        if first_padded_chunk < t_row:
+            assert (o[:, start + first_padded_chunk : start + t_row] == 0).all()
+
+        if i in stored_indices:
+            offset = int(checkpoint_offsets[i])
+            _, expected_ckpt = _run(
+                (
+                    q[:, start : start + offset].contiguous(),
+                    k[:, start : start + offset].contiguous(),
+                    v[:, start : start + offset].contiguous(),
+                    g[:, start : start + offset].contiguous(),
+                    beta[:, start : start + offset].contiguous(),
+                ),
+                [offset],
+                initial_state=initial_state[i : i + 1],
+            )
+            torch.testing.assert_close(
+                snapshots[i], expected_ckpt[0], atol=1e-3, rtol=1e-3
+            )
+        else:
+            assert (snapshots[i] == 7.0).all()
+
+
+def test_chunk_gated_delta_rule_valid_query_lens_non_varlen() -> None:
+    """Non-varlen [B, T, H, K] padded batches match unpadded reference."""
+    torch.set_default_device(current_platform.device_type)
+    set_random_seed(1)
+
+    B, T = 4, 192
+    valid_lens = [0, 19, 64, 150]
+    q, k = (
+        F.normalize(torch.randn(B, T, NUM_K_HEADS, HEAD_DIM), dim=-1).bfloat16()
+        for _ in range(2)
+    )
+    v = torch.randn(B, T, NUM_V_HEADS, HEAD_DIM).bfloat16()
+    g = F.logsigmoid(torch.randn(B, T, NUM_V_HEADS))
+    beta = torch.sigmoid(torch.randn(B, T, NUM_V_HEADS))
+
+    for b_idx, vlen in enumerate(valid_lens):
+        if vlen < T:
+            q[b_idx, vlen:].zero_()
+            k[b_idx, vlen:].zero_()
+            v[b_idx, vlen:].zero_()
+            g[b_idx, vlen:].zero_()
+            beta[b_idx, vlen:].zero_()
+
+    initial_state = 0.1 * torch.randn(B, NUM_V_HEADS, HEAD_DIM, HEAD_DIM)
+    valid_query_lens = torch.tensor(valid_lens, dtype=torch.int32)
+
+    o, final_state = chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        valid_query_lens=valid_query_lens,
+    )
+
+    for b_idx, vlen in enumerate(valid_lens):
+        if vlen == 0:
+            torch.testing.assert_close(
+                final_state[b_idx], initial_state[b_idx], atol=0, rtol=0
+            )
+            assert (o[b_idx] == 0).all()
+            continue
+        ref_o, ref_state = chunk_gated_delta_rule(
+            q=q[b_idx : b_idx + 1, :vlen].contiguous(),
+            k=k[b_idx : b_idx + 1, :vlen].contiguous(),
+            v=v[b_idx : b_idx + 1, :vlen].contiguous(),
+            g=g[b_idx : b_idx + 1, :vlen].contiguous(),
+            beta=beta[b_idx : b_idx + 1, :vlen].contiguous(),
+            initial_state=initial_state[b_idx : b_idx + 1],
+            output_final_state=True,
+        )
+        torch.testing.assert_close(o[b_idx, :vlen], ref_o[0], atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(
+            final_state[b_idx], ref_state[0], atol=1e-3, rtol=1e-3
+        )
+        first_padded_chunk = ((vlen + 63) // 64) * 64
+        if first_padded_chunk < T:
+            assert (o[b_idx, first_padded_chunk:] == 0).all()
+
+
+def test_chunk_gated_delta_rule_valid_query_lens_validation() -> None:
+    torch.set_default_device(current_platform.device_type)
+    q = torch.zeros(1, 128, NUM_K_HEADS, HEAD_DIM, dtype=torch.bfloat16)
+    v = torch.zeros(1, 128, NUM_V_HEADS, HEAD_DIM, dtype=torch.bfloat16)
+    g = torch.zeros(1, 128, NUM_V_HEADS)
+    cu_seqlens = torch.tensor([0, 64, 128], dtype=torch.int32)
+    with pytest.raises(ValueError, match="valid_query_lens must have shape"):
+        chunk_gated_delta_rule(
+            q,
+            q,
+            v,
+            g,
+            g,
+            cu_seqlens=cu_seqlens,
+            valid_query_lens=torch.tensor([64], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="same device"):
+        chunk_gated_delta_rule(
+            q,
+            q,
+            v,
+            g,
+            g,
+            cu_seqlens=cu_seqlens,
+            valid_query_lens=torch.tensor([64, 64], dtype=torch.int32, device="cpu"),
+        )

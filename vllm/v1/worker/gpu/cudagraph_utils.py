@@ -216,6 +216,10 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        # FULL CUDA graph replay reads capture-time input/metadata tensors by
+        # raw device address; retain references until release_graphs() so Python
+        # GC cannot free and let the CUDA allocator reuse those addresses.
+        self._fullgraph_capture_inputs: dict[BatchExecutionDescriptor, Any] = {}
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -463,9 +467,19 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        self._fullgraph_capture_inputs.clear()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
+
+    def _retain_fullgraph_capture_inputs(
+        self, desc: BatchExecutionDescriptor, inputs: Any
+    ) -> None:
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return
+        if not hasattr(self, "_fullgraph_capture_inputs"):
+            self._fullgraph_capture_inputs = {}
+        self._fullgraph_capture_inputs[desc] = inputs
 
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
@@ -853,6 +867,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                 finish = self.ubatch_runner.begin_capturable_run(
                     model, model_inputs, ubatch_state, for_capture=True
                 )
+                self._retain_fullgraph_capture_inputs(
+                    desc,
+                    (model_inputs, ubatch_state),
+                )
 
                 def ubatch_forward_fn(cg_mode: CUDAGraphMode) -> None:
                     assert cg_mode != CUDAGraphMode.PIECEWISE, (
@@ -882,6 +900,17 @@ class ModelCudaGraphManager(CudaGraphManager):
             is_padding = input_buffers.is_padding[:num_tokens]
             if pcp_manager is not None:
                 is_padding = pcp_manager.moe_is_padding(is_padding)
+
+            self._retain_fullgraph_capture_inputs(
+                desc,
+                (
+                    model_inputs,
+                    attn_metadata,
+                    slot_mappings,
+                    is_padding,
+                    num_tokens_across_dp,
+                ),
+            )
 
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
                 batch_descriptor = None

@@ -16,6 +16,11 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+@triton.heuristics(
+    {
+        "HAS_VALID_QUERY_LEN": lambda args: args["valid_query_lens_ptr"] is not None,
+    }
+)
 @triton.jit
 def _fused_post_conv_kernel(
     # ---- inputs ----
@@ -25,6 +30,7 @@ def _fused_post_conv_kernel(
     # ---- params ----
     A_log_ptr,  # [HV]
     dt_bias_ptr,  # [HV]
+    valid_query_lens_ptr,  # [num_rows] int32 or None
     # ---- outputs ----
     q_ptr,  # [L, H, K] contiguous
     k_ptr,  # [L, H, K] contiguous
@@ -52,6 +58,8 @@ def _fused_post_conv_kernel(
     BLOCK_T: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    ROW_LENGTH: tl.constexpr,
+    HAS_VALID_QUERY_LEN: tl.constexpr,
 ):
     """Single fused kernel for post-conv1d preparation.
 
@@ -77,22 +85,39 @@ def _fused_post_conv_kernel(
     beta_ptr += t_start * HV
 
     offs_t = tl.arange(0, BLOCK_T)  # [BLOCK_T], relative to t_start
-    mask_t = t_start + offs_t < L
+    abs_t = t_start + offs_t
+    mask_t = abs_t < L
+    if HAS_VALID_QUERY_LEN:
+        if ROW_LENGTH > 0:
+            row = abs_t // ROW_LENGTH
+            row_pos = abs_t % ROW_LENGTH
+            row_valid_len = tl.load(valid_query_lens_ptr + row, mask=mask_t, other=0)
+            valid_mask_t = mask_t & (row_pos < row_valid_len)
+        else:
+            valid_len = tl.load(valid_query_lens_ptr)
+            valid_mask_t = mask_t & (abs_t < valid_len)
+    else:
+        valid_mask_t = mask_t
 
     if i_head < H:
         # ============ Q/K head processing ============
         i_h = i_head
         offs_k = tl.arange(0, BK)  # [BK]
         mask_k = offs_k < K
-        mask_qk_2d = mask_t[:, None] & mask_k[None, :]  # [BLOCK_T, BK]
+        valid_qk_2d = valid_mask_t[:, None] & mask_k[None, :]  # [BLOCK_T, BK]
+        store_qk_2d = mask_t[:, None] & mask_k[None, :]  # [BLOCK_T, BK]
 
         # Load Q features: mixed_qkv[t, i_h*K + k]
         q_offsets = offs_t[:, None] * stride_x_tok + i_h * K + offs_k[None, :]
-        q_f32 = tl.load(mixed_qkv_ptr + q_offsets, mask=mask_qk_2d, other=0).to(tl.float32)
+        q_f32 = tl.load(mixed_qkv_ptr + q_offsets, mask=valid_qk_2d, other=0).to(
+            tl.float32
+        )
 
         # Load K features: mixed_qkv[t, HK + i_h*K + k]
         k_offsets = offs_t[:, None] * stride_x_tok + HK + i_h * K + offs_k[None, :]
-        k_f32 = tl.load(mixed_qkv_ptr + k_offsets, mask=mask_qk_2d, other=0).to(tl.float32)
+        k_f32 = tl.load(mixed_qkv_ptr + k_offsets, mask=valid_qk_2d, other=0).to(
+            tl.float32
+        )
 
         if APPLY_L2NORM:
             q_sq_sum = tl.sum(q_f32 * q_f32, axis=1)  # [BLOCK_T]
@@ -108,7 +133,7 @@ def _fused_post_conv_kernel(
         tl.store(
             q_ptr + q_out,
             q_f32.to(q_ptr.dtype.element_ty),
-            mask=mask_qk_2d,
+            mask=store_qk_2d,
         )
 
         # Store K
@@ -116,14 +141,15 @@ def _fused_post_conv_kernel(
         tl.store(
             k_ptr + k_out,
             k_f32.to(k_ptr.dtype.element_ty),
-            mask=mask_qk_2d,
+            mask=store_qk_2d,
         )
     else:
         # ============ V head + gating processing ============
         i_hv = i_head - H
         offs_v = tl.arange(0, BV)  # [BV]
         mask_v = offs_v < V
-        mask_v_2d = mask_t[:, None] & mask_v[None, :]  # [BLOCK_T, BV]
+        valid_v_2d = valid_mask_t[:, None] & mask_v[None, :]  # [BLOCK_T, BV]
+        store_v_2d = mask_t[:, None] & mask_v[None, :]  # [BLOCK_T, BV]
 
         V_OFFSET: tl.constexpr = 2 * H * K
 
@@ -131,11 +157,11 @@ def _fused_post_conv_kernel(
         v_offsets = (
             offs_t[:, None] * stride_x_tok + V_OFFSET + i_hv * V + offs_v[None, :]
         )
-        v_vals = tl.load(mixed_qkv_ptr + v_offsets, mask=mask_v_2d, other=0)
+        v_vals = tl.load(mixed_qkv_ptr + v_offsets, mask=valid_v_2d, other=0)
 
         # Store V
         v_out = offs_t[:, None] * stride_v_tok + i_hv * V + offs_v[None, :]
-        tl.store(v_ptr + v_out, v_vals, mask=mask_v_2d)
+        tl.store(v_ptr + v_out, v_vals, mask=store_v_2d)
 
         # Gating: one scalar per (token, v-head)
         A_log_val = tl.load(A_log_ptr + i_hv).to(tl.float32)
@@ -143,8 +169,8 @@ def _fused_post_conv_kernel(
 
         a_offsets = offs_t * stride_a_tok + i_hv
         b_offsets = offs_t * stride_b_tok + i_hv
-        a_vals = tl.load(a_ptr + a_offsets, mask=mask_t, other=0).to(tl.float32)
-        b_vals = tl.load(b_ptr + b_offsets, mask=mask_t, other=0).to(tl.float32)
+        a_vals = tl.load(a_ptr + a_offsets, mask=valid_mask_t, other=0).to(tl.float32)
+        b_vals = tl.load(b_ptr + b_offsets, mask=valid_mask_t, other=0).to(tl.float32)
 
         # g = -exp(A_log) * softplus(a + dt_bias)
         x = a_vals + dt_bias_val
@@ -158,6 +184,11 @@ def _fused_post_conv_kernel(
         beta_vals = tl.sigmoid(b_vals)
         if BETA_SCALE != 1.0:
             beta_vals *= BETA_SCALE
+
+        if HAS_VALID_QUERY_LEN:
+            pad_g = 1.0 if OUTPUT_G_EXP else 0.0
+            g_vals = tl.where(valid_mask_t, g_vals, pad_g)
+            beta_vals = tl.where(valid_mask_t, beta_vals, 0.0)
 
         gb_offsets = offs_t * HV + i_hv
         tl.store(g_ptr + gb_offsets, g_vals, mask=mask_t)
@@ -176,6 +207,8 @@ def fused_post_conv_prep(
     apply_l2norm: bool = True,
     output_g_exp: bool = False,
     beta_scale: float = 1.0,
+    valid_query_lens: torch.Tensor | None = None,
+    physical_row_length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused post-conv1d prep: split + l2norm + gating in one kernel.
 
@@ -191,6 +224,14 @@ def fused_post_conv_prep(
         apply_l2norm: whether to L2-normalize q and k
         output_g_exp: if True, output exp(g) instead of g (for FlashInfer)
         beta_scale: multiplier applied to sigmoid(b).
+        valid_query_lens: optional int32 tensor of logical (unpadded) token
+            lengths. When `physical_row_length` is None, shape must be `(1,)`
+            (1D batch); otherwise shape must be `(L // physical_row_length,)`
+            (2D uniform-row batch). Padded tokens receive zero `q`, `k`, `v`,
+            `beta`, and neutral `g` (`1.0` if `output_g_exp` else `0.0`).
+        physical_row_length: optional fixed physical length of each row when
+            `valid_query_lens` is provided for a 2D padded batch. Must divide
+            `L` evenly.
 
     Returns:
         q: [L, H, K] contiguous, optionally l2-normalized
@@ -211,6 +252,26 @@ def fused_post_conv_prep(
     assert qkv_dim == 2 * H * K + HV * V, (
         f"qkv_dim={qkv_dim} != 2*H*K + HV*V = {2 * H * K + HV * V}"
     )
+    if valid_query_lens is not None:
+        row_length = physical_row_length if physical_row_length is not None else L
+        if L > 0:
+            if row_length <= 0 or L % row_length != 0:
+                raise ValueError(
+                    f"physical_row_length={row_length} must be positive and "
+                    f"divide L={L}"
+                )
+            expected_rows = L // row_length
+            if valid_query_lens.shape != (expected_rows,):
+                raise ValueError(
+                    f"valid_query_lens must have shape ({expected_rows},), "
+                    f"got {tuple(valid_query_lens.shape)}"
+                )
+        elif physical_row_length is not None and physical_row_length <= 0:
+            raise ValueError(
+                f"physical_row_length={physical_row_length} must be positive"
+            )
+        if valid_query_lens.device != device:
+            raise ValueError("valid_query_lens must be on the same device as input")
 
     # Allocate outputs in target contiguous layout
     q = torch.empty(L, H, K, dtype=dtype, device=device)
@@ -235,6 +296,7 @@ def fused_post_conv_prep(
         b_ptr=b,
         A_log_ptr=A_log,
         dt_bias_ptr=dt_bias,
+        valid_query_lens_ptr=valid_query_lens,
         q_ptr=q,
         k_ptr=k,
         v_ptr=v,
@@ -259,6 +321,7 @@ def fused_post_conv_prep(
         BLOCK_T=BLOCK_T,
         BK=BK,
         BV=BV,
+        ROW_LENGTH=(physical_row_length or 0) if valid_query_lens is not None else 0,
         num_warps=4,
         num_stages=2,
     )
@@ -266,12 +329,18 @@ def fused_post_conv_prep(
     return q, k, v, g, beta
 
 
+@triton.heuristics(
+    {
+        "HAS_VALID_QUERY_LEN": lambda args: args["valid_query_lens_ptr"] is not None,
+    }
+)
 @triton.jit
 def _post_conv_gating_kernel(
     a_ptr,  # [L, HV]
     b_ptr,  # [L, HV]
     A_log_ptr,  # [HV]
     dt_bias_ptr,  # [HV]
+    valid_query_lens_ptr,  # [num_rows] int32 or None
     g_ptr,  # [L, HV] float32
     beta_ptr,  # [L, HV] float32
     stride_a_tok,
@@ -282,21 +351,40 @@ def _post_conv_gating_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BHV: tl.constexpr,
+    ROW_LENGTH: tl.constexpr,
+    HAS_VALID_QUERY_LEN: tl.constexpr,
 ):
     """g and beta of `_fused_post_conv_kernel`, with the same arithmetic."""
     t_start = tl.program_id(0).to(tl.int64) * BLOCK_T
     offs_t = t_start + tl.arange(0, BLOCK_T)
     offs_h = tl.arange(0, BHV)
     mask_h = offs_h < HV
-    mask = (offs_t < L)[:, None] & mask_h[None, :]
+    mask_t = offs_t < L
+    if HAS_VALID_QUERY_LEN:
+        if ROW_LENGTH > 0:
+            row = offs_t // ROW_LENGTH
+            row_pos = offs_t % ROW_LENGTH
+            row_valid_len = tl.load(valid_query_lens_ptr + row, mask=mask_t, other=0)
+            valid_mask_t = mask_t & (row_pos < row_valid_len)
+        else:
+            valid_len = tl.load(valid_query_lens_ptr)
+            valid_mask_t = mask_t & (offs_t < valid_len)
+    else:
+        valid_mask_t = mask_t
+    load_mask = valid_mask_t[:, None] & mask_h[None, :]
+    store_mask = mask_t[:, None] & mask_h[None, :]
 
     A_log_val = tl.load(A_log_ptr + offs_h, mask=mask_h, other=0).to(tl.float32)
     dt_bias_val = tl.load(dt_bias_ptr + offs_h, mask=mask_h, other=0).to(tl.float32)
     a_vals = tl.load(
-        a_ptr + offs_t[:, None] * stride_a_tok + offs_h[None, :], mask=mask, other=0
+        a_ptr + offs_t[:, None] * stride_a_tok + offs_h[None, :],
+        mask=load_mask,
+        other=0,
     ).to(tl.float32)
     b_vals = tl.load(
-        b_ptr + offs_t[:, None] * stride_b_tok + offs_h[None, :], mask=mask, other=0
+        b_ptr + offs_t[:, None] * stride_b_tok + offs_h[None, :],
+        mask=load_mask,
+        other=0,
     ).to(tl.float32)
 
     x = a_vals + dt_bias_val[None, :]
@@ -308,9 +396,13 @@ def _post_conv_gating_kernel(
     if BETA_SCALE != 1.0:
         beta_vals *= BETA_SCALE
 
+    if HAS_VALID_QUERY_LEN:
+        g_vals = tl.where(valid_mask_t[:, None], g_vals, 0.0)
+        beta_vals = tl.where(valid_mask_t[:, None], beta_vals, 0.0)
+
     gb_offsets = offs_t[:, None] * HV + offs_h[None, :]
-    tl.store(g_ptr + gb_offsets, g_vals, mask=mask)
-    tl.store(beta_ptr + gb_offsets, beta_vals, mask=mask)
+    tl.store(g_ptr + gb_offsets, g_vals, mask=store_mask)
+    tl.store(beta_ptr + gb_offsets, beta_vals, mask=store_mask)
 
 
 def fused_post_conv_gating(
@@ -319,6 +411,8 @@ def fused_post_conv_gating(
     A_log: torch.Tensor,  # [HV]
     dt_bias: torch.Tensor,  # [HV]
     beta_scale: float = 1.0,
+    valid_query_lens: torch.Tensor | None = None,
+    physical_row_length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Only the g and beta outputs of `fused_post_conv_prep`.
 
@@ -330,6 +424,26 @@ def fused_post_conv_gating(
         beta: [L, HV] float32
     """
     L, HV = a.shape
+    if valid_query_lens is not None:
+        row_length = physical_row_length if physical_row_length is not None else L
+        if L > 0:
+            if row_length <= 0 or L % row_length != 0:
+                raise ValueError(
+                    f"physical_row_length={row_length} must be positive and "
+                    f"divide L={L}"
+                )
+            expected_rows = L // row_length
+            if valid_query_lens.shape != (expected_rows,):
+                raise ValueError(
+                    f"valid_query_lens must have shape ({expected_rows},), "
+                    f"got {tuple(valid_query_lens.shape)}"
+                )
+        elif physical_row_length is not None and physical_row_length <= 0:
+            raise ValueError(
+                f"physical_row_length={physical_row_length} must be positive"
+            )
+        if valid_query_lens.device != a.device:
+            raise ValueError("valid_query_lens must be on the same device as input")
     g = torch.empty(L, HV, dtype=torch.float32, device=a.device)
     beta = torch.empty(L, HV, dtype=torch.float32, device=a.device)
     if L == 0:
@@ -341,6 +455,7 @@ def fused_post_conv_gating(
         b_ptr=b,
         A_log_ptr=A_log,
         dt_bias_ptr=dt_bias,
+        valid_query_lens_ptr=valid_query_lens,
         g_ptr=g,
         beta_ptr=beta,
         stride_a_tok=a.stride(0),
@@ -351,6 +466,7 @@ def fused_post_conv_gating(
         SOFTPLUS_THRESHOLD=20.0,
         BLOCK_T=BLOCK_T,
         BHV=triton.next_power_of_2(HV),
+        ROW_LENGTH=(physical_row_length or 0) if valid_query_lens is not None else 0,
         num_warps=4,
     )
     return g, beta

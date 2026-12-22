@@ -107,6 +107,14 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 slot_mappings_buffer=slot_mappings_buffer,
             )
+            self._retain_fullgraph_capture_inputs(
+                desc,
+                (
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                ),
+            )
 
             forward_kwargs = {}
             # Only draft decode takes num_speculative_steps. Draft prefill can also

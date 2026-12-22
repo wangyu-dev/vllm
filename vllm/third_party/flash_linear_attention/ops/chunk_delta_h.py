@@ -53,6 +53,7 @@ def _prune_configs(configs, named_args, **kwargs):
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "STORE_CHECKPOINT": lambda args: args["checkpoint_offsets"] is not None,
+        "HAS_VALID_LENGTHS": lambda args: args["valid_query_lens"] is not None,
     }
 )
 @triton.autotune(
@@ -68,7 +69,12 @@ def _prune_configs(configs, named_args, **kwargs):
 )
 @triton.jit(
     do_not_specialize=["T"],
-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+        "valid_query_lens",
+    ],
 )
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -84,6 +90,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     chunk_offsets,
     checkpoint_state,
     checkpoint_offsets,
+    valid_query_lens,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -98,6 +105,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
+    HAS_VALID_LENGTHS: tl.constexpr,
     USE_EXP2: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
@@ -114,6 +122,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
+    valid_T = T
+    loop_NT = NT
+    if HAS_VALID_LENGTHS:
+        valid_T = tl.minimum(
+            tl.maximum(tl.load(valid_query_lens + i_n).to(tl.int32), 0), T
+        )
+        loop_NT = tl.minimum(tl.cdiv(valid_T, BT), NT)
 
     # [BV, BK]
     b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
@@ -144,7 +159,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # The state after o_c tokens is the one entering chunk o_c / BT. Only
         # offsets on a chunk boundary strictly inside the sequence are stored.
         o_c = tl.load(checkpoint_offsets + i_n).to(tl.int32)
-        i_c = tl.where((o_c > 0) & (o_c % BT == 0) & (o_c < T), o_c // BT, -1)
+        i_c = tl.where((o_c > 0) & (o_c % BT == 0) & (o_c < valid_T), o_c // BT, -1)
         checkpoint_state = checkpoint_state + i_nh.to(tl.int64) * V * K
 
     # load initial state
@@ -176,7 +191,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
     # main recurrence
-    for i_t in range(NT):
+    for i_t in range(loop_NT):
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
         p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]
@@ -233,16 +248,24 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 p_v, b_v.to(p_v.dtype.element_ty), mask=m_t[:, None] & m_v[None, :]
             )
 
-        last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
+        m_valid_t = (o_t < valid_T) if HAS_VALID_LENGTHS else m_t
+        active_chunk = i_t.to(tl.int64) * BT < valid_T
+        last_idx = tl.maximum(
+            min((i_t.to(tl.int64) + 1) * BT, valid_T.to(tl.int64)) - 1, 0
+        )
         if USE_G:
-            b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
+            b_g_last = tl.load(
+                g + bos * H + last_idx * H + i_h,
+                mask=active_chunk,
+                other=0.0,
+            )
             p_g = g + bos * H + i_h + o_t * H
-            b_g = tl.load(p_g, mask=m_t, other=0.0)
+            b_g = tl.load(p_g, mask=m_valid_t, other=0.0)
             if USE_EXP2:
-                b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
+                b_v = b_v * tl.where(m_valid_t, exp2(b_g_last - b_g), 0)[:, None]
                 b_g_last = exp2(b_g_last)
             else:
-                b_v = b_v * tl.where(m_t, exp(b_g_last - b_g), 0)[:, None]
+                b_v = b_v * tl.where(m_valid_t, exp(b_g_last - b_g), 0)[:, None]
                 b_g_last = exp(b_g_last)
             b_h1 *= b_g_last
             if K > 64:
@@ -256,7 +279,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             o_k1 = tl.arange(0, 64)
             b_gk_last1 = tl.load(
                 gk + (bos + last_idx) * H * K + i_h * K + o_k1,
-                mask=(o_k1 < K),
+                mask=(o_k1 < K) & active_chunk,
                 other=0.0,
             )
             if USE_EXP2:
@@ -266,7 +289,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             if K > 64:
                 b_gk_last2 = tl.load(
                     gk + (bos + last_idx) * H * K + i_h * K + o_k2,
-                    mask=(o_k2 < K),
+                    mask=(o_k2 < K) & active_chunk,
                     other=0.0,
                 )
                 if USE_EXP2:
@@ -276,7 +299,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             if K > 128:
                 b_gk_last3 = tl.load(
                     gk + (bos + last_idx) * H * K + i_h * K + o_k3,
-                    mask=(o_k3 < K),
+                    mask=(o_k3 < K) & active_chunk,
                     other=0.0,
                 )
                 if USE_EXP2:
@@ -286,7 +309,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             if K > 192:
                 b_gk_last4 = tl.load(
                     gk + (bos + last_idx) * H * K + i_h * K + o_k4,
-                    mask=(o_k4 < K),
+                    mask=(o_k4 < K) & active_chunk,
                     other=0.0,
                 )
                 if USE_EXP2:
@@ -296,19 +319,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v = b_v.to(k.dtype.element_ty)
 
         p_k = k + o_k1[:, None] + o_t[None, :] * stride_k
-        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_k = tl.load(p_k, mask=m_k1[:, None] & m_valid_t[None, :], other=0.0)
         b_h1 += tl.trans(tl.dot(b_k, b_v))
         if K > 64:
             p_k = k + o_k2[:, None] + o_t[None, :] * stride_k
-            b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
+            b_k = tl.load(p_k, mask=m_k2[:, None] & m_valid_t[None, :], other=0.0)
             b_h2 += tl.trans(tl.dot(b_k, b_v))
         if K > 128:
             p_k = k + o_k3[:, None] + o_t[None, :] * stride_k
-            b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
+            b_k = tl.load(p_k, mask=m_k3[:, None] & m_valid_t[None, :], other=0.0)
             b_h3 += tl.trans(tl.dot(b_k, b_v))
         if K > 192:
             p_k = k + o_k4[:, None] + o_t[None, :] * stride_k
-            b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
+            b_k = tl.load(p_k, mask=m_k4[:, None] & m_valid_t[None, :], other=0.0)
             b_h4 += tl.trans(tl.dot(b_k, b_v))
     # epilogue
     if STORE_FINAL_STATE:
@@ -345,6 +368,7 @@ def chunk_gated_delta_rule_fwd_h(
     use_exp2: bool = False,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    valid_query_lens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run the chunk-state recurrence.
 
@@ -400,6 +424,7 @@ def chunk_gated_delta_rule_fwd_h(
         chunk_offsets=chunk_offsets,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        valid_query_lens=valid_query_lens,
         T=T,
         H=H,
         Hg=Hg,
@@ -408,7 +433,7 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_EXP2=use_exp2,
     )
-    if use_cdna3_launchers:
+    if use_cdna3_launchers and valid_query_lens is None:
         from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3
 
         chunk_gated_delta_rule_fwd_h_cdna3(grid, args, num_seq_heads=N * H)
