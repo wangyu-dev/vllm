@@ -113,6 +113,14 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 causal=causal,
             )
             attn_metadata, slot_mappings = attn_state
+            self._retain_fullgraph_capture_inputs(
+                desc,
+                (
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                ),
+            )
 
             def forward(cg_mode: CUDAGraphMode) -> None:
                 prepare_forward(num_reqs, attn_metadata)
