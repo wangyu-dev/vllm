@@ -183,6 +183,24 @@ class DefaultModelState(ModelState):
                 input_batch.num_tokens_after_padding
             ).zero_()
 
+        if input_batch.valid_query_lens is not None:
+            # Padded pure-prefill FULL CUDA graph only runs on text-only batches
+            # without multimodal inputs or prompt embeddings. Embed the entire
+            # padded token buffer into the persistent `inputs_embeds` tensor so
+            # both valid and padded rows contain finite embeddings.
+            input_ids_padded = input_batch.input_ids[
+                : input_batch.num_tokens_after_padding
+            ]
+            inputs_embeds = (
+                self.encoder_runner.inputs_embeds
+                if self.supports_mm_inputs
+                else self.inputs_embeds
+            )
+            inputs_embeds[: input_batch.num_tokens_after_padding] = (
+                self.model.embed_input_ids(input_ids_padded)
+            )
+            return inputs_embeds[: input_batch.num_tokens_after_padding]
+
         # Use unpadded input_ids to match is_mm_embed size (num_tokens).
         # input_batch.input_ids may be padded for CUDA graphs.
         input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
@@ -234,6 +252,15 @@ class DefaultModelState(ModelState):
             input_batch.positions,
         )
         positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
+        if (
+            input_batch.valid_query_lens is not None
+            and input_batch.num_reqs < input_batch.num_reqs_after_padding
+        ):
+            uniform_len = (
+                input_batch.num_tokens_after_padding
+                // input_batch.num_reqs_after_padding
+            )
+            positions[:, input_batch.num_reqs * uniform_len :].zero_()
         return {"positions": positions}
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
@@ -310,5 +337,7 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            valid_query_lens=getattr(input_batch, "valid_query_lens", None),
+            logical_seq_lens=getattr(input_batch, "logical_seq_lens", None),
         )
         return attn_metadata

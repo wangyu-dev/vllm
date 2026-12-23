@@ -1577,6 +1577,38 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     def set_workspace_buffer(self, workspace_buffer: torch.Tensor):
         self._workspace_buffer = workspace_buffer
 
+    def supports_padded_prefill_cudagraph(self) -> bool:
+        if (
+            self.use_dcp
+            or self.use_doc_segments
+            or self.mm_prefix_query_ranges is not None
+            or self.vllm_config.diffusion_config is not None
+            or self.vllm_config.attention_config.use_non_causal
+            or (
+                self.q_data_type_prefill != FP8_DTYPE
+                and self.cache_dtype.startswith("fp8")
+            )
+        ):
+            return False
+        prefill_force_trtllm = (
+            True
+            if self.page_size >= 128
+            else self.attention_config.use_trtllm_attention
+        )
+        return use_trtllm_attention(
+            self.num_qo_heads,
+            self.num_kv_heads,
+            1,
+            1,
+            self.dcp_world_size,
+            self.cache_dtype,
+            self.q_data_type_prefill,
+            is_prefill=True,
+            force_use_trtllm=prefill_force_trtllm,
+            has_sinks=self.has_sinks,
+            has_spec=self.reorder_batch_threshold > 1,
+        )
+
     @staticmethod
     def _uses_trtllm_gen_varlen_decode(
         vllm_config: VllmConfig,
@@ -1913,7 +1945,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         use_mm_prefix = num_mm_tokens > 0
 
-        route_decode = not dynamic_causal and (causal or self.use_xqa)
+        route_decode = (
+            common_attn_metadata.valid_query_lens is None
+            and not dynamic_causal
+            and (causal or self.use_xqa)
+        )
         if route_decode:
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(

@@ -36,6 +36,8 @@ def _warmup_regime(
     compile_ranges: Sequence[Range],
 ) -> WarmupRegime | None:
     """Return a shared regime key, or None to warm `desc` individually."""
+    if desc.is_padded_prefill:
+        return None
     if (
         desc.cg_mode == CUDAGraphMode.FULL
         and desc.uniform_token_count is None

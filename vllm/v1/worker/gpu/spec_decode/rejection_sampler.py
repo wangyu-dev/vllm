@@ -507,9 +507,15 @@ class RejectionSampler:
             logprobs_dims,
         )
 
+        logical_seq_lens = getattr(input_batch, "logical_seq_lens", None)
+        effective_seq_lens = (
+            logical_seq_lens
+            if logical_seq_lens is not None
+            else input_batch.seq_lens
+        )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,
-            input_batch.seq_lens,
+            effective_seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
             self.sampler.req_states.prefill_len.gpu,

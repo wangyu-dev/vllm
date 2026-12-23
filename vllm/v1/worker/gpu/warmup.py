@@ -50,7 +50,9 @@ def preserve_serving_state(model_runner: GPUModelRunner) -> Generator[None]:
     finally:
         _remove_all_requests(model_runner)
         model_runner.block_tables.redirect_writes_to_null_block = False
-        if model_runner.kv_block_zeroer is not None:
+        if model_runner.compilation_config.prefill_full_cudagraph_capture_shapes:
+            model_runner._zero_null_blocks()
+        elif model_runner.kv_block_zeroer is not None:
             model_runner.kv_block_zeroer.zero_block_ids([0])
 
 
@@ -685,6 +687,99 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+
+
+@torch.inference_mode()
+def warmup_padded_prefill_cudagraph_kernels(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+) -> None:
+    """Warm up padded-prefill input preparation and post-update Triton kernels.
+
+    `warmup_kernels()` runs before `capture_model()`, so padded prefill FULL
+    CUDA graphs are not yet registered there. Running synthetic steps for the
+    smallest `num_reqs == 1` and `num_reqs > 1` captured prefill descriptors
+    JIT-compiles the `HAS_VALID_QUERY_LENS=True` / `ZERO_TAIL=True` and
+    `num_reqs_padded == 1` vs `> 1` Triton specializations before the JIT
+    monitor activates.
+    """
+    if model_runner.is_pooling_model or model_runner.vllm_config.is_mm_encoder_only:
+        return
+    prefill_descs_map = model_runner.cudagraph_manager._prefill_full_descs
+    if not prefill_descs_map:
+        return
+    prefill_descs = prefill_descs_map.get(0) or next(iter(prefill_descs_map.values()))
+    if not prefill_descs:
+        return
+
+    valid_descs = [
+        d
+        for d in prefill_descs
+        if d.num_reqs is not None
+        and d.uniform_token_count is not None
+        and d.num_reqs > 0
+        and d.uniform_token_count > model_runner.decode_query_len
+        and d.uniform_token_count <= model_runner.max_model_len
+        and d.num_reqs * d.uniform_token_count <= model_runner.max_num_tokens
+    ]
+    if not valid_descs:
+        return
+    warmup_descs = []
+    single_req_desc = next((d for d in valid_descs if d.num_reqs == 1), None)
+    if single_req_desc is not None:
+        warmup_descs.append(single_req_desc)
+    multi_req_desc = next((d for d in valid_descs if d.num_reqs > 1), None)
+    if multi_req_desc is not None:
+        warmup_descs.append(multi_req_desc)
+    if not warmup_descs:
+        warmup_descs.append(valid_descs[0])
+
+    with preserve_serving_state(model_runner):
+        kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+        block_count = _warmup_block_counter(model_runner)
+        blocks = _WarmupBlockIds(model_runner)
+        sampling_params = SamplingParams(
+            max_tokens=1, temperature=0.0, watermarking=False
+        )
+
+        model_runner.kv_connector.set_disabled(True)
+        try:
+            for step_idx, desc in enumerate(warmup_descs):
+                num_reqs = desc.num_reqs
+                prompt_len = desc.uniform_token_count
+                assert num_reqs is not None and prompt_len is not None
+                prefill_block_counts = [
+                    block_count(prompt_len, s) for s in kv_cache_groups
+                ]
+                req_ids = [
+                    f"_prefill_cg_warmup_{step_idx}_{i}_" for i in range(num_reqs)
+                ]
+                prompt_token_ids = _warmup_token_ids(model_runner, prompt_len)
+                prefill_output = SchedulerOutput.make_empty()
+                prefill_output.scheduled_new_reqs = [
+                    NewRequestData(
+                        req_id=req_id,
+                        prompt_token_ids=prompt_token_ids,
+                        mm_features=[],
+                        sampling_params=sampling_params,
+                        pooling_params=None,
+                        packed_block_ids=blocks.alloc(prefill_block_counts),
+                        num_computed_tokens=0,
+                        lora_request=None,
+                        prefill_token_ids=prompt_token_ids,
+                    )
+                    for req_id in req_ids
+                ]
+                prefill_output.num_scheduled_tokens = dict.fromkeys(req_ids, prompt_len)
+                prefill_output.total_num_scheduled_tokens = num_reqs * prompt_len
+
+                cleanup_output = SchedulerOutput.make_empty()
+                cleanup_output.finished_req_ids = set(req_ids)
+                _run_step(worker_execute_model, worker_sample_tokens, prefill_output)
+                _run_step(worker_execute_model, None, cleanup_output)
+        finally:
+            model_runner.kv_connector.set_disabled(False)
 
 
 def _warmup_kernels(

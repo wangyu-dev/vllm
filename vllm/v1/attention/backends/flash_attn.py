@@ -996,6 +996,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 (max_num_tokens, 2), dtype=torch.int32, device=self.device
             )
 
+    def supports_padded_prefill_cudagraph(self) -> bool:
+        return (
+            self.get_cudagraph_support(self.vllm_config, self.kv_cache_spec)
+            == AttentionCGSupport.ALWAYS
+            and self.dcp_world_size == 1
+            and not self.use_doc_segments
+            and self.mm_prefix_query_ranges_gpu is None
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -1044,10 +1053,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     aot_schedule = False
 
         max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
-        if (
-            self.use_full_cuda_graph
-            and self.max_cudagraph_size is not None
-            and num_actual_tokens <= self.max_cudagraph_size
+        if self.use_full_cuda_graph and (
+            (
+                self.max_cudagraph_size is not None
+                and num_actual_tokens <= self.max_cudagraph_size
+            )
+            or common_attn_metadata.valid_query_lens is not None
         ):
             # NOTE(woosuk): Setting num_splits > 1 may increase the memory
             # usage, because the intermediate buffers of size [num_splits,

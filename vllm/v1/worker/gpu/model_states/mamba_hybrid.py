@@ -210,6 +210,8 @@ class MambaHybridModelState(DefaultModelState):
         # scheduling.
         block = 256
         grid = (triton.cdiv(num_reqs, block),)
+        valid_query_lens = getattr(input_batch, "valid_query_lens", None)
+        has_valid_query_lens = valid_query_lens is not None
         preprocess_mamba_align_fused_kernel[grid](
             input_batch.idx_mapping,
             self._mamba_state_idx_gpu,
@@ -221,6 +223,12 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs,
             BLOCK_SIZE=block,
             MAMBA_BLOCK_SIZE=ctx.block_size,
+            valid_query_lens_ptr=(
+                valid_query_lens
+                if has_valid_query_lens
+                else input_batch.query_start_loc
+            ),
+            HAS_VALID_QUERY_LENS=has_valid_query_lens,
         )
 
         ctx.run_fused_precopy(
@@ -326,8 +334,12 @@ class MambaHybridModelState(DefaultModelState):
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
+                logical_seq_lens = getattr(input_batch, "logical_seq_lens", None)
                 all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
+                    logical_seq_lens
+                    if logical_seq_lens is not None
+                    else input_batch.seq_lens,
+                    num_reqs,
                 )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
@@ -366,6 +378,8 @@ class MambaHybridModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             pcp_partitioned=input_batch.pcp is not None,
+            valid_query_lens=getattr(input_batch, "valid_query_lens", None),
+            logical_seq_lens=getattr(input_batch, "logical_seq_lens", None),
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

@@ -20,6 +20,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
+    AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
 from vllm.v1.hisparse.binding import (
@@ -419,6 +420,25 @@ def get_varlen_cudagraph_unsupported_backend(
     return None
 
 
+def get_padded_prefill_cudagraph_unsupported_backends(
+    attn_groups: list[list[AttentionGroup]],
+    checked_layer_names: set[str] | None = None,
+) -> list[tuple[str, AttentionMetadataBuilder]]:
+    """Return `(backend_name, builder)` for every attention group that does not
+    support padded pure-prefill FULL CUDA graphs."""
+    unsupported: list[tuple[str, AttentionMetadataBuilder]] = []
+    for groups in attn_groups:
+        for group in groups_with_metadata_builders(groups):
+            if checked_layer_names is not None and checked_layer_names.isdisjoint(
+                group.layer_names
+            ):
+                continue
+            builder = group.get_metadata_builder(0)
+            if not builder.supports_padded_prefill_cudagraph():
+                unsupported.append((group.backend.__name__, builder))
+    return unsupported
+
+
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
@@ -513,8 +533,14 @@ def build_attn_metadata(
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
     pcp_partitioned: bool = False,
+    valid_query_lens: torch.Tensor | None = None,
+    logical_seq_lens: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
+    if valid_query_lens is not None:
+        valid_query_lens = valid_query_lens[:num_reqs]
+    if logical_seq_lens is not None:
+        logical_seq_lens = logical_seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
         # FULL graphs include inactive padded requests. Their prompt lengths
         # must be zero, just like the padded sequence lengths and slot mapping.
@@ -585,6 +611,8 @@ def build_attn_metadata(
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             req_idx=req_idx,
+            valid_query_lens=valid_query_lens,
+            logical_seq_lens=logical_seq_lens,
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
         )

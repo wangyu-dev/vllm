@@ -89,6 +89,8 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    # Rectangular padded pure-prefill FULL CUDA graph: (num_reqs, uniform_token_count).
+    is_padded_prefill: bool = False
 
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
@@ -228,6 +230,7 @@ class CudaGraphManager:
         # captured FULL graph's memory delta for extrapolation.
         self._max_full_descs_to_capture: int | None = None
         self._capture_mem_samples: list[int] | None = None
+        self._capture_prefill_mem_samples: list[int] | None = None
 
         # (num_tokens, num_active_loras) -> token-keyed descriptors to try.
         self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
@@ -237,6 +240,9 @@ class CudaGraphManager:
         self._decode_descs: dict[
             tuple[int, int, int], list[BatchExecutionDescriptor]
         ] = {}
+        # num_active_loras -> padded pure-prefill FULL descriptors sorted by
+        # (num_tokens, num_reqs, uniform_token_count).
+        self._prefill_full_descs: dict[int, list[BatchExecutionDescriptor]] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
 
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
@@ -412,6 +418,70 @@ class CudaGraphManager:
         )
         for desc in decode_descs + token_keyed_descs:
             descs_by_mode[desc.cg_mode].append(desc)
+
+        prefill_full_shapes = (
+            self.compilation_config.prefill_full_cudagraph_capture_shapes
+        )
+        if (
+            prefill_full_shapes
+            and self.dp_size == 1
+            and self.cudagraph_mode.has_full_cudagraphs()
+        ):
+            max_model_len = self.vllm_config.model_config.max_model_len
+            max_batched_tokens = (
+                self.vllm_config.scheduler_config.max_num_batched_tokens
+            )
+            valid_shapes: list[tuple[int, int]] = []
+            seen_shapes: set[tuple[int, int]] = set()
+            for shape in prefill_full_shapes:
+                r, q_len = int(shape[0]), int(shape[1])
+                if (r, q_len) in seen_shapes:
+                    continue
+                seen_shapes.add((r, q_len))
+                if (
+                    r < 1
+                    or q_len < 1
+                    or r > self.max_num_reqs
+                    or q_len > max_model_len
+                    or r * q_len > max_batched_tokens
+                ):
+                    logger.warning(
+                        "Dropping prefill_full_cudagraph_capture_shapes entry "
+                        "(%d, %d): exceeds limits (max_num_reqs=%d, "
+                        "max_model_len=%d, max_num_batched_tokens=%d).",
+                        r,
+                        q_len,
+                        self.max_num_reqs,
+                        max_model_len,
+                        max_batched_tokens,
+                    )
+                    continue
+                valid_shapes.append((r, q_len))
+
+            for num_active_loras in self.lora_capture_cases:
+                prefill_descs = [
+                    BatchExecutionDescriptor(
+                        cg_mode=CUDAGraphMode.FULL,
+                        num_tokens=r * q_len,
+                        num_reqs=r,
+                        uniform_token_count=q_len,
+                        max_query_len=q_len,
+                        num_active_loras=num_active_loras,
+                        is_padded_prefill=True,
+                    )
+                    for r, q_len in valid_shapes
+                ]
+                prefill_descs.sort(
+                    key=lambda d: (
+                        d.num_tokens,
+                        d.num_reqs or 0,
+                        d.uniform_token_count or 0,
+                    )
+                )
+                if prefill_descs:
+                    self._prefill_full_descs[num_active_loras] = prefill_descs
+                    descs_by_mode[CUDAGraphMode.FULL].extend(prefill_descs)
+
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
@@ -518,8 +588,15 @@ class CudaGraphManager:
                 ):
                     # Profiling only: capture a sample of the largest FULL
                     # graphs; the total cost is extrapolated from their
-                    # per-graph memory deltas.
-                    descs = descs[: self._max_full_descs_to_capture]
+                    # per-graph memory deltas. Sample decode and padded prefill
+                    # FULL graphs separately so large prefill graphs do not
+                    # skew decode graph memory extrapolation.
+                    decode_full = [d for d in descs if not d.is_padded_prefill]
+                    prefill_full = [d for d in descs if d.is_padded_prefill]
+                    descs = (
+                        decode_full[: self._max_full_descs_to_capture]
+                        + prefill_full[: self._max_full_descs_to_capture]
+                    )
                 to_warm = descs_to_warm(
                     descs, self.compilation_config, self.max_num_reqs
                 )
@@ -550,7 +627,12 @@ class CudaGraphManager:
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
+                        mem_samples_target = (
+                            self._capture_prefill_mem_samples
+                            if desc.is_padded_prefill
+                            else self._capture_mem_samples
+                        )
+                        if mem_samples_target is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
@@ -565,10 +647,10 @@ class CudaGraphManager:
                             # forks copy_stream, but wait_prefetch only happens in
                             # the next forward pass.
                             get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
+                        if mem_samples_target is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
+                            mem_samples_target.append(free_before - free_after)
                         self.graphs[desc] = graph
                         compilation_counter.num_cudagraph_captured += 1
 
@@ -588,6 +670,9 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        is_pure_prefill: bool = False,
+        prefill_max_query_len: int = 0,
+        prefill_max_computed_tokens: int = 0,
     ) -> BatchExecutionDescriptor:
         """Find the graph to run a batch with, else an eager descriptor.
 
@@ -599,6 +684,29 @@ class CudaGraphManager:
         """
         effective_loras = self._resolve_effective_loras(num_active_loras)
         if self._graphs_captured and num_tokens > 0:
+            if (
+                is_pure_prefill
+                and num_ubatches == 1
+                and self.dp_size == 1
+                and self._prefill_full_descs
+            ):
+                max_model_len = self.vllm_config.model_config.max_model_len
+                min_util = (
+                    self.compilation_config.prefill_full_cudagraph_min_utilization
+                )
+                for desc in self._prefill_full_descs.get(effective_loras, ()):
+                    assert (
+                        desc.num_reqs is not None
+                        and desc.uniform_token_count is not None
+                    )
+                    if (
+                        desc.num_reqs >= num_reqs
+                        and desc.uniform_token_count >= prefill_max_query_len
+                        and prefill_max_computed_tokens + desc.uniform_token_count
+                        <= max_model_len
+                        and (num_tokens / desc.num_tokens) >= min_util
+                    ):
+                        return desc
             candidates = self._candidates.get((num_tokens, effective_loras), [])
             if uniform_token_count is not None:
                 decode_descs = self._decode_descs.get(
@@ -875,6 +983,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                is_padded_prefill=desc.is_padded_prefill,
             )
 
             # Capture with dummy rows marked as padding.
@@ -978,13 +1087,19 @@ def prepare_inputs_to_capture(
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
+    is_padded_prefill: bool = False,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
         # even when the dummy batch distributes one token to each request.
         max_query_len = num_tokens
     input_batch = InputBatch.make_dummy(
-        num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
+        num_reqs,
+        num_tokens,
+        input_buffers,
+        max_query_len=max_query_len,
+        uniform_token_count=max_query_len if is_padded_prefill else None,
+        is_padded_prefill=is_padded_prefill,
     )
     if pcp_manager is not None:
         input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
@@ -1143,7 +1258,9 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                 ]
             manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
             mem_samples: list[int] = []
+            prefill_mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
+            manager._capture_prefill_mem_samples = prefill_mem_samples
 
             with capture_outside_cumem_pool():
                 measured = int(runner.capture_model(profile_only=True))
@@ -1153,9 +1270,25 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # extrapolated total. FULL and PIECEWISE share one pool here just as
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
-            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
-            full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
-            return max(measured - sum(mem_samples) + full_estimate, 0)
+            full_descs = manager._capture_descs.get(CUDAGraphMode.FULL, [])
+            num_prefill_full = sum(
+                1 for d in full_descs if getattr(d, "is_padded_prefill", False)
+            )
+            num_decode_full = len(full_descs) - num_prefill_full
+            decode_estimate = _extrapolate_full_graph_memory(
+                mem_samples, num_decode_full
+            )
+            prefill_estimate = _extrapolate_full_graph_memory(
+                prefill_mem_samples, num_prefill_full
+            )
+            return max(
+                measured
+                - sum(mem_samples)
+                - sum(prefill_mem_samples)
+                + decode_estimate
+                + prefill_estimate,
+                0,
+            )
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
@@ -1202,6 +1335,13 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
         min(runner.max_num_reqs, runner.compilation_config.max_cudagraph_capture_size)
         or 1
     )
+    prefill_shapes = runner.compilation_config.prefill_full_cudagraph_capture_shapes
+    if prefill_shapes:
+        max_prefill_reqs = max(
+            (int(r) for r, _ in prefill_shapes if int(r) <= runner.max_num_reqs),
+            default=0,
+        )
+        min_blocks = max(min_blocks, max_prefill_reqs)
     minimal_config = builder.get_kv_cache_config_from_groups(
         runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
     )

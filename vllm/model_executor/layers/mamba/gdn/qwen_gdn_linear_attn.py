@@ -726,6 +726,7 @@ class ChunkGatedDeltaRule(CustomOp):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ):
         # g is in log space in this dispatch layer (shared with the Triton/FLA
         # backends); FlashInfer takes exp(g), so exp here.
@@ -762,6 +763,7 @@ class ChunkGatedDeltaRule(CustomOp):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ):
         return fla_chunk_gated_delta_rule(
             q=q,
@@ -776,6 +778,7 @@ class ChunkGatedDeltaRule(CustomOp):
             chunk_offsets=chunk_offsets,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             core_attn_out=core_attn_out,
+            valid_query_lens=valid_query_lens,
         )
 
     def forward_cutedsl(
@@ -793,6 +796,7 @@ class ChunkGatedDeltaRule(CustomOp):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ):
         from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
             chunk_gated_delta_rule_cutedsl,
@@ -837,6 +841,7 @@ class ChunkGatedDeltaRule(CustomOp):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ):
         o = None
         if core_attn_out is not None:
@@ -872,8 +877,9 @@ class ChunkGatedDeltaRule(CustomOp):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ):
-        if not is_hip_gdn_supported(q, v, cu_seqlens):
+        if valid_query_lens is not None or not is_hip_gdn_supported(q, v, cu_seqlens):
             return self.forward_native(
                 q=q,
                 k=k,
@@ -887,6 +893,7 @@ class ChunkGatedDeltaRule(CustomOp):
                 chunk_offsets=chunk_offsets,
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
                 core_attn_out=core_attn_out,
+                valid_query_lens=valid_query_lens,
             )
 
         if use_qk_l2norm_in_kernel:
@@ -2515,6 +2522,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             attn_metadata.num_prefills > 0
             and attn_metadata.num_decodes == 0
+            and attn_metadata.prefill_valid_query_lens is None
             and self.conv1d.bias is None
             and self.activation in ("silu", "swish")
             and gdn_prefill_conv_supported(
@@ -2581,6 +2589,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             lens = attn_metadata.non_spec_query_lens_cpu
             if (
                 flydsl_conv is not None
+                and attn_metadata.prefill_valid_query_lens is None
                 and lens is not None
                 and non_spec_query_start_loc is not None
                 and non_spec_query_start_loc.shape == (len(lens) + 1,)
@@ -2611,6 +2620,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     cache_indices=non_spec_state_indices_tensor,
                     query_start_loc=non_spec_query_start_loc,
                     metadata=attn_metadata,
+                    valid_query_lens=attn_metadata.prefill_valid_query_lens,
                 ).transpose(0, 1)
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
@@ -2713,6 +2723,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         apply_l2norm=True,
                         output_g_exp=self.gdn_prefill_backend == "flashinfer",
                         beta_scale=self.beta_scale,
+                        valid_query_lens=attn_metadata.prefill_valid_query_lens,
+                        physical_row_length=attn_metadata.prefill_physical_row_length,
                     )
             (
                 query_non_spec,
@@ -2951,6 +2963,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     use_qk_l2norm_in_kernel=False,
                     core_attn_out=prefill_out,
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+                    valid_query_lens=attn_metadata.prefill_valid_query_lens,
                 )
                 prefill_in_place = prefill_out is not None
             # Init cache (FlashInfer updates it in place)
@@ -3061,6 +3074,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # it runs depends on what shares the step, so batch invariance skips it.
         use_cp = (
             not envs.VLLM_BATCH_INVARIANT
+            and attn_metadata.prefill_valid_query_lens is None
             and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
             and attn_metadata.num_prefills * v.shape[-2]
             < current_platform.num_compute_units(v.device.index)
@@ -3076,13 +3090,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             read_indices, write_indices = state_indices, None
         else:
-            # A fresh sequence reads row -1, the zero state. Dummy rows point at
-            # the null block, which must stay clean: they write row -1, i.e.
-            # nothing.
-            read_indices = torch.where(has_initial_state, state_indices, -1)
-            write_indices = state_indices.masked_fill(
-                state_indices == NULL_BLOCK_ID, -1
+            # A fresh sequence reads row -1, the zero state. Dummy and padded
+            # rows point at the null block, which must stay clean: they read
+            # zero initial state and write row -1, i.e. nothing.
+            is_valid_slot = state_indices != NULL_BLOCK_ID
+            read_indices = torch.where(
+                has_initial_state & is_valid_slot, state_indices, -1
             )
+            write_indices = state_indices.masked_fill(~is_valid_slot, -1)
         state_checkpoints = None
         if plan is not None:
             (state_checkpoints,) = current_workspace_manager().get_simultaneous(

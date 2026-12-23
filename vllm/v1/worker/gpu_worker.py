@@ -161,6 +161,7 @@ from .gpu.warmup import (
     preserve_serving_state,
     run_kv_cache_sizing_warmup,
     warmup_kernels,
+    warmup_padded_prefill_cudagraph_kernels,
 )
 from .utils import request_memory
 
@@ -1368,6 +1369,14 @@ class Worker(WorkerBase):
                 assert sample_hidden_states is not None
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
+
+        if (
+            self.vllm_config.kernel_config.enable_jit_warmup
+            and not self.model_config.enforce_eager
+        ):
+            warmup_padded_prefill_cudagraph_kernels(
+                self.model_runner, self.execute_model, self.sample_tokens
+            )
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

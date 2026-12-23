@@ -177,6 +177,7 @@ class BlockTables:
         out: tuple[torch.Tensor, ...] | None = None,
         out_ptrs: torch.Tensor | None = None,
         num_computed_tokens: torch.Tensor | None = None,
+        zero_tail: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Gather the batch's block-table rows into the forward-pass tables.
 
@@ -219,6 +220,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
+            ZERO_TAIL=zero_tail,
             BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
@@ -246,9 +248,13 @@ class BlockTables:
         positions: torch.Tensor,
         num_tokens_padded: int,
         out: torch.Tensor | None = None,
+        valid_query_lens: torch.Tensor | None = None,
+        num_computed_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.num_kv_cache_groups == 0:
             return (self.slot_mappings if out is None else out)[:, :num_tokens_padded]
+        if valid_query_lens is not None:
+            assert num_computed_tokens is not None
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
@@ -256,6 +262,12 @@ class BlockTables:
             slot_mappings.shape[1],
             idx_mapping,
             query_start_loc,
+            valid_query_lens if valid_query_lens is not None else query_start_loc,
+            num_computed_tokens
+            if num_computed_tokens is not None
+            else query_start_loc,
+            self.num_blocks.gpu,
+            self.num_blocks.gpu.stride(0),
             positions,
             self.block_table_ptrs,
             self.block_table_strides,
@@ -265,6 +277,7 @@ class BlockTables:
             slot_mappings,
             slot_mappings.stride(0),
             self.cp_rank,
+            HAS_VALID_QUERY_LENS=valid_query_lens is not None,
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
@@ -297,6 +310,7 @@ def _gather_block_tables_kernel(
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
     MASK_SLIDING_WINDOW: tl.constexpr,
+    ZERO_TAIL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -342,12 +356,24 @@ def _gather_block_tables_kernel(
         )
         tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
 
+    if ZERO_TAIL:
+        # Zero entries past num_blocks so padded prefill queries (which may
+        # have seq_len > num_computed + valid_len) read physical block 0
+        # instead of stale block IDs left in the persistent buffer.
+        for i in tl.range(num_blocks, max_num_blocks, BLOCK_SIZE):
+            offset = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
+
 
 @triton.jit
 def _compute_slot_mappings_kernel(
     max_num_tokens,
     idx_mapping,  # [num_reqs]
     query_start_loc,  # [num_reqs + 1]
+    valid_query_lens_ptr,  # [num_reqs] when HAS_VALID_QUERY_LENS else unused
+    num_computed_tokens_ptr,  # [max_num_reqs] when HAS_VALID_QUERY_LENS else unused
+    num_blocks_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    num_blocks_stride,
     pos,  # [num_tokens]
     block_table_ptrs,  # [num_kv_cache_groups]
     block_table_strides,  # [num_kv_cache_groups]
@@ -357,6 +383,7 @@ def _compute_slot_mappings_kernel(
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
     cp_rank,
+    HAS_VALID_QUERY_LENS: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
@@ -391,37 +418,78 @@ def _compute_slot_mappings_kernel(
     is_real_req = req_state_idx >= 0
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)
+    if HAS_VALID_QUERY_LENS:
+        valid_len = tl.load(valid_query_lens_ptr + batch_idx)
+        num_computed = tl.load(
+            num_computed_tokens_ptr + req_state_idx, mask=is_real_req, other=0
+        )
+        req_num_blocks = tl.load(
+            num_blocks_ptr + group_id * num_blocks_stride + req_state_idx,
+            mask=is_real_req,
+            other=0,
+        )
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
-        positions = tl.load(pos + offset, mask=offset < end_idx, other=0)
+        in_range = offset < end_idx
+        positions = tl.load(pos + offset, mask=in_range, other=0)
+        if HAS_VALID_QUERY_LENS:
+            tok_in_req = offset - start_idx
+            is_valid_tok = in_range & (tok_in_req < valid_len)
+            # Padded tokens in [valid_len, uniform_query_len) have pos=0 for RoPE,
+            # so reconstruct their KV sequence positions to detect whether they
+            # fall inside the request's private partially-filled last physical
+            # block. Writing finite K/V there prevents padded queries from
+            # reading uninitialized/stale NaN/Inf memory in that tail block.
+            kv_positions = tl.where(is_valid_tok, positions, num_computed + tok_in_req)
+        else:
+            is_valid_tok = True
+            kv_positions = positions
 
         if CP_SIZE == 1:
             # Common case: Context parallelism is not used.
-            local_positions = positions
+            local_positions = kv_positions
             is_local = True
         else:
             # Context parallelism is used.
             virtual_block_size = kv_block_size * CP_SIZE
-            virtual_block_indices = positions // virtual_block_size
-            virtual_block_offsets = positions % virtual_block_size
+            virtual_block_indices = kv_positions // virtual_block_size
+            virtual_block_offsets = kv_positions % virtual_block_size
             is_local = virtual_block_offsets // CP_INTERLEAVE % CP_SIZE == cp_rank
             rounds = virtual_block_offsets // (CP_INTERLEAVE * CP_SIZE)
             remainder = virtual_block_offsets % CP_INTERLEAVE
             local_offsets = rounds * CP_INTERLEAVE + remainder
             local_positions = virtual_block_indices * kv_block_size + local_offsets
-            local_positions = tl.where(sharded, local_positions, positions)
+            local_positions = tl.where(sharded, local_positions, kv_positions)
             is_local = ~sharded | is_local
 
-        block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)
+        block_idx_cand = local_positions // kv_block_size
+        if HAS_VALID_QUERY_LENS:
+            in_allocated_tail = (
+                in_range & (~is_valid_tok) & (block_idx_cand < req_num_blocks)
+            )
+            should_load_block = mapping_enabled & (is_valid_tok | in_allocated_tail)
+        else:
+            in_allocated_tail = False
+            should_load_block = mapping_enabled & is_valid_tok
+
+        block_indices = tl.where(should_load_block, block_idx_cand, 0)
         block_offsets = local_positions % kv_block_size
         block_numbers = tl.load(
             block_table_ptr + req_state_idx * block_table_stride + block_indices,
-            mask=is_local & is_real_req,
+            mask=is_local & is_real_req & should_load_block,
             other=0,
         )
         slot_ids = block_numbers * kv_block_size + block_offsets
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
 
-        slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
-        tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
+        if HAS_VALID_QUERY_LENS:
+            should_emit_slot = (
+                mapping_enabled
+                & is_real_req
+                & (is_valid_tok | (in_allocated_tail & (block_numbers > 0)))
+            )
+        else:
+            should_emit_slot = mapping_enabled & is_real_req & is_valid_tok
+        slot_ids = tl.where(should_emit_slot, slot_ids, PAD_ID)
+        tl.store(slot_mapping_ptr + offset, slot_ids, mask=in_range)

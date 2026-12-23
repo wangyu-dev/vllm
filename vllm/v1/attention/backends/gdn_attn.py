@@ -205,6 +205,8 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
+    prefill_valid_query_lens: torch.Tensor | None = None
+    prefill_physical_row_length: int | None = None
     aiter_prefill_metadata: object | None = None
 
     # The following attributes are for triton implementation of causal_conv1d
@@ -369,6 +371,81 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 (replayssm_max_bs,), dtype=torch.int8, device=device
             )
 
+        # Padded pure-prefill FULL CUDA graph state:
+        # - Dynamic per-step buffers (`prefill_state_indices_buf`,
+        #   `prefill_has_initial_state_buf`) are updated in-place before replay.
+        # - Read-only index tables (`chunk_indices`, `chunk_offsets`,
+        #   `nums_dict`, `batch_ptr`, `token_chunk_offset_ptr`) depend solely
+        #   on the rectangular shape `(num_reqs, uniform_query_len)` and are
+        #   cached here so captured graph pointers remain alive across replays.
+        self._prefill_cg_index_cache: dict[
+            tuple[int, int],
+            tuple[
+                torch.Tensor | None,
+                torch.Tensor | None,
+                dict,
+                torch.Tensor,
+                torch.Tensor,
+            ],
+        ] = {}
+        prefill_max_reqs = vllm_config.scheduler_config.max_num_seqs
+        self.prefill_state_indices_buf = torch.zeros(
+            (prefill_max_reqs,), dtype=torch.int32, device=device
+        )
+        self.prefill_has_initial_state_buf = torch.zeros(
+            (prefill_max_reqs,), dtype=torch.bool, device=device
+        )
+
+    def supports_padded_prefill_cudagraph(self) -> bool:
+        return (
+            type(self) is GDNAttentionMetadataBuilder
+            and self.gdn_prefill_backend in ("triton", "flashinfer")
+            and not self.use_replayssm
+        )
+
+    def _get_or_create_prefill_cg_index_tables(
+        self,
+        num_reqs: int,
+        uniform_query_len: int,
+        prefill_query_start_loc: torch.Tensor,
+        device: torch.device,
+    ) -> tuple[
+        torch.Tensor | None, torch.Tensor | None, dict, torch.Tensor, torch.Tensor
+    ]:
+        key = (num_reqs, uniform_query_len)
+        cached = self._prefill_cg_index_cache.get(key)
+        if cached is not None:
+            return cached
+        query_start_loc_cpu = torch.arange(
+            0,
+            (num_reqs + 1) * uniform_query_len,
+            uniform_query_len,
+            dtype=torch.int32,
+        )
+        if self.gdn_prefill_backend == "flashinfer":
+            chunk_indices, chunk_offsets = None, None
+        else:
+            chunk_indices, chunk_offsets = self._build_chunk_metadata(
+                prefill_query_start_loc,
+                query_start_loc_cpu,
+                device,
+            )
+        nums_dict, batch_ptr, token_chunk_offset_ptr = (
+            compute_causal_conv1d_metadata(
+                query_start_loc_cpu,
+                device=device,
+            )
+        )
+        entry = (
+            chunk_indices,
+            chunk_offsets,
+            nums_dict,
+            batch_ptr,
+            token_chunk_offset_ptr,
+        )
+        self._prefill_cg_index_cache[key] = entry
+        return entry
+
     @staticmethod
     def _check_chunk_metadata_override(
         builder_cls: type["GDNAttentionMetadataBuilder"], backend: str
@@ -457,10 +534,79 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         else:
             block_table_tensor = mamba_get_block_table_tensor(
                 m.block_table_tensor,
-                m.seq_lens,
+                m.logical_seq_lens if m.logical_seq_lens is not None else m.seq_lens,
                 self.kv_cache_spec,
                 self.vllm_config.cache_config.enable_prefix_caching,
                 self.num_speculative_blocks,
+            )
+
+        if m.valid_query_lens is not None:
+            assert self.supports_padded_prefill_cudagraph(), (
+                "Padded prefill FULL CUDA graph requires "
+                "GDNAttentionMetadataBuilder with gdn_prefill_backend in "
+                "('triton', 'flashinfer') "
+                "and ReplaySSM disabled."
+            )
+            assert m.mamba_prefill_checkpoints is None, (
+                "Padded prefill FULL CUDA graph does not support Mamba "
+                "prefill checkpoints."
+            )
+            num_reqs = m.num_reqs
+            uniform_query_len = m.max_query_len
+            assert m.num_actual_tokens == num_reqs * uniform_query_len, (
+                f"Expected rectangular padded prefill batch "
+                f"({num_reqs} * {uniform_query_len}), got "
+                f"{m.num_actual_tokens} tokens."
+            )
+            state_indices_buf = self.prefill_state_indices_buf[:num_reqs]
+            state_indices_buf.copy_(
+                block_table_tensor[:num_reqs, 0], non_blocking=True
+            )
+            state_indices_buf.masked_fill_(
+                m.valid_query_lens <= 0, NULL_BLOCK_ID
+            )
+            has_initial_state_buf = self.prefill_has_initial_state_buf[
+                :num_reqs
+            ]
+            torch.gt(
+                m.compute_num_computed_tokens(),
+                0,
+                out=has_initial_state_buf,
+            )
+            has_initial_state_buf.logical_and_(m.valid_query_lens > 0)
+            (
+                chunk_indices,
+                chunk_offsets,
+                nums_dict,
+                batch_ptr,
+                token_chunk_offset_ptr,
+            ) = self._get_or_create_prefill_cg_index_tables(
+                num_reqs,
+                uniform_query_len,
+                query_start_loc,
+                query_start_loc.device,
+            )
+            return GDNAttentionMetadata(
+                num_prefills=num_reqs,
+                num_prefill_tokens=m.num_actual_tokens,
+                num_decodes=0,
+                num_decode_tokens=0,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=m.num_actual_tokens,
+                has_initial_state=has_initial_state_buf,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                prefill_query_start_loc=query_start_loc,
+                prefill_state_indices=state_indices_buf,
+                prefill_has_initial_state=has_initial_state_buf,
+                prefill_valid_query_lens=m.valid_query_lens,
+                prefill_physical_row_length=uniform_query_len,
+                non_spec_query_start_loc=query_start_loc,
+                non_spec_state_indices_tensor=state_indices_buf,
+                nums_dict=nums_dict,
+                batch_ptr=batch_ptr,
+                token_chunk_offset_ptr=token_chunk_offset_ptr,
             )
 
         uniform_spec_sequence_length = None
@@ -966,6 +1112,20 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if self.vllm_config.cache_config.enable_prefix_caching:
             assert self.mamba_aligned_state_indices is not None
             blk_table = self.mamba_aligned_state_indices
+        if m.prefill_valid_query_lens is not None:
+            batch_size = m.prefill_valid_query_lens.shape[0]
+            state_indices_buf = self.prefill_state_indices_buf[:batch_size]
+            state_indices_buf.copy_(
+                blk_table[:batch_size, 0], non_blocking=True
+            )
+            state_indices_buf.masked_fill_(
+                m.prefill_valid_query_lens <= 0, NULL_BLOCK_ID
+            )
+            return replace(
+                m,
+                non_spec_state_indices_tensor=state_indices_buf,
+                prefill_state_indices=state_indices_buf,
+            )
         masks = m.spec_sequence_masks_cpu
         spec_indices = non_spec_indices = prefill_indices = None
         if masks is None:
@@ -1018,6 +1178,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         Currently, only decode is supported for full cudagraphs with Mamba.
         """
         m = common_attn_metadata
+
+        if m.valid_query_lens is not None:
+            return self.build(0, m)
 
         assert (
             m.num_reqs <= self.decode_cudagraph_max_bs

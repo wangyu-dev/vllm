@@ -244,6 +244,9 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    is_pure_prefill: bool = False,
+    prefill_max_query_len: int = 0,
+    prefill_max_computed_tokens: int = 0,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -311,6 +314,11 @@ def dispatch_cg_and_sync_dp(
             num_active_loras=num_active_loras,
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
+            ),
+            is_pure_prefill=is_pure_prefill if dp_size == 1 else False,
+            prefill_max_query_len=prefill_max_query_len if dp_size == 1 else 0,
+            prefill_max_computed_tokens=(
+                prefill_max_computed_tokens if dp_size == 1 else 0
             ),
         )
 

@@ -35,6 +35,7 @@ def chunk_gated_delta_rule_fwd(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    valid_query_lens: torch.Tensor | None = None,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -72,6 +73,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        valid_query_lens=valid_query_lens,
     )
     o = chunk_fwd_o(
         q=q,
@@ -83,6 +85,7 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         core_attn_out=core_attn_out,
+        valid_query_lens=valid_query_lens,
     )
     if SUPPRESS_LEVEL < 3:
         return g, o, A, final_state, None, None, None
@@ -111,6 +114,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         core_attn_out: torch.Tensor | None = None,
         checkpoint_state: torch.Tensor | None = None,
         checkpoint_offsets: torch.Tensor | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -131,6 +135,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             core_attn_out=core_attn_out,
             checkpoint_state=checkpoint_state,
             checkpoint_offsets=checkpoint_offsets,
+            valid_query_lens=valid_query_lens,
         )
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -159,6 +164,7 @@ def chunk_gated_delta_rule(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    valid_query_lens: torch.Tensor | None = None,
 ):
     r"""
     Args:
@@ -190,6 +196,12 @@ def chunk_gated_delta_rule(
         checkpoint_offsets (Optional[torch.Tensor]):
             Token offsets of shape `[N]`, `0` for none. Only multiples of the 64-token
             chunk below the sequence length are stored.
+        valid_query_lens (Optional[torch.Tensor]):
+            Logical (unpadded) token length of shape `[N]` for each sequence when
+            running fixed-shape padded batches (e.g. CUDA Graph replay). Clamped to
+            `[0, T]` per sequence. Callers must ensure padded positions in `q`, `k`,
+            `v`, `beta`, and raw `g` are zeroed so intermediate WY and output
+            computations match the unpadded sequence.
     Returns:
         o (torch.Tensor):
             Outputs of shape `[B, T, H, V]`.
@@ -243,8 +255,8 @@ def chunk_gated_delta_rule(
             )
     if (checkpoint_state is None) != (checkpoint_offsets is None):
         raise ValueError("checkpoint_state and checkpoint_offsets go together")
+    N = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
     if checkpoint_state is not None:
-        N = q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1
         # Checked here: input_guard would write into a contiguous copy.
         if checkpoint_state.shape != (N, *v.shape[-2:], k.shape[-1]) or not (
             checkpoint_state.is_contiguous()
@@ -259,6 +271,14 @@ def chunk_gated_delta_rule(
                 f"checkpoint_offsets must have shape [{N}], got "
                 f"{tuple(checkpoint_offsets.shape)}"
             )
+    if valid_query_lens is not None:
+        if valid_query_lens.shape != (N,):
+            raise ValueError(
+                f"valid_query_lens must have shape [{N}], got "
+                f"{tuple(valid_query_lens.shape)}"
+            )
+        if valid_query_lens.device != q.device:
+            raise ValueError("valid_query_lens must be on the same device as q")
     if scale is None:
         scale = k.shape[-1] ** -0.5
     o, final_state = ChunkGatedDeltaRuleFunction.apply(
@@ -277,5 +297,6 @@ def chunk_gated_delta_rule(
         core_attn_out,
         checkpoint_state,
         checkpoint_offsets,
+        valid_query_lens,
     )
     return o, final_state

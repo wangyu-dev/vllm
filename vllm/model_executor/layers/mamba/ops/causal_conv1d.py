@@ -13,6 +13,11 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 
+@triton.heuristics(
+    {
+        "HAS_VALID_QUERY_LENS": lambda args: args["valid_query_lens_ptr"] is not None,
+    }
+)
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
@@ -25,6 +30,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     query_start_loc_ptr,
     batch_ptr,
     token_chunk_offset_ptr,
+    valid_query_lens_ptr,
     o_ptr,  # (dim, seqlen) - actually pointing to x_ptr
     # Matrix dimensions
     dim: tl.constexpr,
@@ -48,6 +54,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     KERNEL_WIDTH: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
     HAS_NULL_BLOCK: tl.constexpr,
+    HAS_VALID_QUERY_LENS: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -84,6 +91,11 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     sequence_end_index = tl.load(query_start_loc_ptr + idx_seq + 1)
     # find the actual sequence length
     seqlen = sequence_end_index - sequence_start_index
+    state_seqlen = seqlen
+    if HAS_VALID_QUERY_LENS:
+        state_seqlen = tl.minimum(
+            tl.maximum(tl.load(valid_query_lens_ptr + idx_seq), 0), seqlen
+        )
 
     token_offset = BLOCK_M * chunk_offset
     segment_len = min(BLOCK_M, seqlen - token_offset)
@@ -189,12 +201,12 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         # STEP 2:
         # here prepare data for updating conv_state
         if (
-            state_len <= seqlen
+            state_len <= state_seqlen
         ):  # SMALL_CACHE=True (only move part of 'x' into conv_state cache)
             # just read from 'x'
             # copy 'x' data to conv_state
             # load only 'x' data (and set 0 before 'x' if seqlen < state_len)
-            idx_tokens_last = (seqlen - state_len) + tl.arange(
+            idx_tokens_last = (state_seqlen - state_len) + tl.arange(
                 0, NP2_STATELEN
             )  # [BLOCK_M]
             x_ptrs = (
@@ -204,7 +216,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             )  # [BLOCK_M,BLOCK_N,]
             mask_x = (
                 (idx_tokens_last >= 0)[:, None]
-                & (idx_tokens_last < seqlen)[:, None]
+                & (idx_tokens_last < state_seqlen)[:, None]
                 & (idx_feats < dim)[None, :]
             )  # token-index  # token-index  # feature-index
             loaded_x = tl.load(x_ptrs, mask_x, 0.0)
@@ -228,16 +240,18 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     conv_states_ptr
                     + (conv_states_input_coord * stride_conv_state_seq)
                     + (idx_feats * stride_conv_state_dim)[None, :]
-                    + ((idx_tokens_conv + seqlen) * stride_conv_state_tok)[:, None]
+                    + ((idx_tokens_conv + state_seqlen) * stride_conv_state_tok)[
+                        :, None
+                    ]
                 )  # [BLOCK_M, BLOCK_N]
                 mask = (
                     (conv_states_input_coord < num_cache_lines)
-                    & ((idx_tokens_conv + seqlen) < state_len)[:, None]
+                    & ((idx_tokens_conv + state_seqlen) < state_len)[:, None]
                     & (idx_feats < dim)[None, :]
                 )
                 conv_state = tl.load(conv_states_ptrs_source, mask, other=0.0)
 
-                VAL = state_len - seqlen
+                VAL = state_len - state_seqlen
 
                 x_ptrs = (
                     x_base[None, :]
@@ -246,7 +260,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
                 mask_x = (
                     (idx_tokens_conv - VAL >= 0)[:, None]
-                    & (idx_tokens_conv - VAL < seqlen)[:, None]
+                    & (idx_tokens_conv - VAL < state_seqlen)[:, None]
                     & (idx_feats < dim)[None, :]
                 )  # token-index  # token-index  # feature-index
                 loaded_x = tl.load(x_ptrs, mask_x, 0.0)
@@ -268,7 +282,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                 # set cols prior to 'x' as zeros + cols from 'x'
                 idx_tokens_conv = tl.arange(0, NP2_STATELEN)  # [BLOCK_M]
 
-                VAL = state_len - seqlen
+                VAL = state_len - state_seqlen
 
                 x_ptrs = (
                     x_base[None, :]
@@ -277,7 +291,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
                 mask_x = (
                     (idx_tokens_conv - VAL >= 0)[:, None]
-                    & (idx_tokens_conv - VAL < seqlen)[:, None]
+                    & (idx_tokens_conv - VAL < state_seqlen)[:, None]
                     & (idx_feats < dim)[None, :]
                 )  # token-index  # token-index  # feature-index
                 new_conv_state = tl.load(x_ptrs, mask_x, 0.0)
@@ -523,6 +537,7 @@ def causal_conv1d_fn(
     null_block_id: int = NULL_BLOCK_ID,
     metadata=None,
     validate_data=False,
+    valid_query_lens: torch.Tensor | None = None,
 ):
     """Support varlen + continuous batching when x is 2D tensor.
 
@@ -563,6 +578,10 @@ def causal_conv1d_fn(
         for example: cache_indices = [pad_slot_id, 1, 20, pad_slot_id]
         in this case, the kernel will not process entries at
         indices 0 and 3
+    valid_query_lens: (batch,) int32, optional
+        logical (unpadded) token length per sequence used when updating
+        `conv_states` for fixed-shape padded batches (e.g. CUDA Graph replay).
+        Clamped to `[0, seqlen]`; convolution outputs still cover physical `seqlen`.
     out: same shape as `x`
     """
     if isinstance(activation, bool) and activation:
@@ -599,6 +618,15 @@ def causal_conv1d_fn(
     np2_statelen = triton.next_power_of_2(state_len)
 
     padded_batch = query_start_loc.size(0) - 1
+    if valid_query_lens is not None:
+        if valid_query_lens.shape != (padded_batch,):
+            raise ValueError(
+                f"valid_query_lens must have shape ({padded_batch},), "
+                f"got {tuple(valid_query_lens.shape)}"
+            )
+        if valid_query_lens.device != x.device:
+            raise ValueError("valid_query_lens must be on the same device as x")
+
     stride_x_dim = x.stride(0)
     stride_x_token = x.stride(1)
     stride_w_dim = weight.stride(0)
@@ -733,6 +761,7 @@ def causal_conv1d_fn(
         query_start_loc,
         batch_ptr,
         token_chunk_offset_ptr,
+        valid_query_lens,
         out,
         # Matrix dimensions
         dim,

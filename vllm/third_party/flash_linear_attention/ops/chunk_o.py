@@ -46,6 +46,7 @@ def _prune_configs(configs, named_args, **kwargs):
     {
         "USE_G": lambda args: args["g"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "HAS_VALID_LENGTHS": lambda args: args.get("valid_query_lens") is not None,
     }
 )
 @triton.autotune(
@@ -59,7 +60,10 @@ def _prune_configs(configs, named_args, **kwargs):
     key=["H", "K", "V", "BT"],
     prune_configs_by={"early_config_prune": _prune_configs},
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(
+    do_not_specialize=["T"],
+    do_not_specialize_on_alignment=["valid_query_lens"],
+)
 def chunk_fwd_kernel_o(
     q,
     k,
@@ -69,6 +73,7 @@ def chunk_fwd_kernel_o(
     o,
     cu_seqlens,
     chunk_indices,
+    valid_query_lens,
     scale,
     T,
     H: tl.constexpr,
@@ -80,6 +85,7 @@ def chunk_fwd_kernel_o(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HAS_VALID_LENGTHS: tl.constexpr,
 ):
     i_v, i_t, i_bh = (
         tl.program_id(0),
@@ -101,6 +107,7 @@ def chunk_fwd_kernel_o(
         T = eos - bos
         NT = tl.cdiv(T, BT)
     else:
+        i_n = i_b.to(tl.int32)
         NT = tl.cdiv(T, BT)
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
@@ -118,6 +125,18 @@ def chunk_fwd_kernel_o(
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     o_v = i_v * BV + tl.arange(0, BV)
+    if HAS_VALID_LENGTHS:
+        valid_T = tl.minimum(
+            tl.maximum(tl.load(valid_query_lens + i_n).to(tl.int32), 0), T
+        )
+        if i_t * BT >= valid_T:
+            p_o = o + o_t[:, None] * (H * V) + o_v[None, :]
+            tl.store(
+                p_o,
+                b_o.to(p_o.dtype.element_ty),
+                mask=m_t[:, None] & (o_v < V)[None, :],
+            )
+            return
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -167,6 +186,7 @@ def chunk_fwd_o(
     chunk_indices: torch.Tensor | None = None,
     chunk_size: int = FLA_CHUNK_SIZE,
     core_attn_out: torch.Tensor | None = None,
+    valid_query_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
@@ -202,12 +222,14 @@ def chunk_fwd_o(
         V=V,
         BT=BT,
     )
-    if use_cdna3_launchers:
+    if use_cdna3_launchers and valid_query_lens is None:
         from .cdna3 import chunk_fwd_o_cdna3
 
         return chunk_fwd_o_cdna3(
             **args, num_chunks=NT, num_batch_heads=B * H, device=q.device.index
         )
+
+    args["valid_query_lens"] = valid_query_lens
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)

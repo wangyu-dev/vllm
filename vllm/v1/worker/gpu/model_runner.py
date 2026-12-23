@@ -122,6 +122,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
     get_kv_cache_layer_configs,
+    get_padded_prefill_cudagraph_unsupported_backends,
     init_attn_backend,
     init_kv_cache,
     warn_if_kv_cache_dtype_recipe_unused,
@@ -878,6 +879,52 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if (
+            self.compilation_config.prefill_full_cudagraph_capture_shapes
+            and cudagraph_mode.has_full_cudagraphs()
+        ):
+            if self.dp_size != 1:
+                raise ValueError(
+                    "prefill_full_cudagraph_capture_shapes currently requires "
+                    f"data_parallel_size == 1, got {self.dp_size}."
+                )
+            unsupported = get_padded_prefill_cudagraph_unsupported_backends(
+                self.attn_groups,
+                checked_layer_names=target_attn_layer_names,
+            )
+            if unsupported:
+                backend_names = ", ".join(
+                    dict.fromkeys(name for name, _ in unsupported)
+                )
+                hint = ""
+                if any("GDN" in name for name, _ in unsupported):
+                    hint = (
+                        " For GDN models, set gdn_prefill_backend to "
+                        "'triton' or 'flashinfer' "
+                        "(with ReplaySSM disabled) to enable padded prefill "
+                        "FULL CUDA graphs."
+                    )
+                if any("FlashInfer" in name for name, _ in unsupported):
+                    hint += (
+                        " For FlashInfer full-attention on non-SM100 GPUs "
+                        "(where TRT-LLM prefill attention is unavailable), "
+                        "select --attention-backend FLASH_ATTN (FA3)."
+                    )
+                raise ValueError(
+                    "prefill_full_cudagraph_capture_shapes is enabled, but the "
+                    f"following attention backends do not support padded "
+                    f"prefill FULL CUDA graphs: {backend_names}.{hint}"
+                )
+        elif self.compilation_config.prefill_full_cudagraph_capture_shapes:
+            logger.warning_once(
+                "prefill_full_cudagraph_capture_shapes=%s is configured, "
+                "but resolved cudagraph_mode=%s does not enable FULL CUDA "
+                "graphs; prefill FULL CUDA graphs will not be captured.",
+                tuple(
+                    self.compilation_config.prefill_full_cudagraph_capture_shapes
+                ),
+                cudagraph_mode,
+            )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -967,6 +1014,46 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
         )
+
+    def _zero_null_blocks(self) -> None:
+        """Zero physical block 0 of KV and Mamba/GDN state caches.
+
+        Dummy runs and CUDA graph capture may redirect writes into block 0.
+        Padded pure-prefill FULL CUDA graph replays read block 0 for padded
+        query tokens and padded request rows, so block 0 must contain finite
+        zeros before serving real requests.
+        """
+        zeroer = self.kv_block_zeroer
+        if zeroer is None:
+            zeroer = KVBlockZeroer(
+                self.device,
+                attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+                kernel_block_sizes=self.kernel_block_sizes,
+                static_forward_context=self.compilation_config.static_forward_context,
+                num_blocks=self.kv_cache_config.num_blocks,
+            )
+        zeroer.zero_block_ids([0])
+
+        static_forward_context = self.compilation_config.static_forward_context
+        for groups in self.attn_groups:
+            for group in groups:
+                if not isinstance(group.kv_cache_spec, MambaSpec):
+                    continue
+                for layer_name in group.layer_names:
+                    layer = static_forward_context.get(layer_name)
+                    if layer is None:
+                        continue
+                    kv_cache = getattr(layer, "kv_cache", None)
+                    if kv_cache is None:
+                        continue
+                    tensors = (
+                        kv_cache
+                        if isinstance(kv_cache, (tuple, list))
+                        else (kv_cache,)
+                    )
+                    for t in tensors:
+                        if isinstance(t, torch.Tensor) and t.numel() > 0:
+                            t[0].zero_()
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
@@ -1315,6 +1402,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
                     self.kv_connector.reset_capture_state()
+                    if (
+                        not profile_only
+                        and self.compilation_config.prefill_full_cudagraph_capture_shapes
+                    ):
+                        self._zero_null_blocks()
 
             # Warmup activations stay cached on the capture streams, which
             # nothing allocates from after capture; release them.
@@ -1587,9 +1679,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
+        is_padded_prefill = batch_desc.is_padded_prefill
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        is_padding[:num_tokens].fill_(False)
-        is_padding[num_tokens:].fill_(True)
+        if not is_padded_prefill:
+            is_padding[:num_tokens].fill_(False)
+            is_padding[num_tokens:].fill_(True)
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1652,11 +1746,38 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
-        query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
-        # Pad for full CUDA graph mode.
-        # Some attention backends like FA3 require query_start_loc to be non-decreasing.
-        query_start_loc_np[num_reqs + 1 :] = num_tokens
+        valid_query_lens: torch.Tensor | None = None
+        logical_seq_lens: torch.Tensor | None = None
+        uniform_prefill_len: int | None = None
+        if is_padded_prefill:
+            assert batch_desc.uniform_token_count is not None
+            assert batch_desc.num_reqs is not None
+            assert adaptive_verification is None
+            uniform_prefill_len = batch_desc.uniform_token_count
+            assert num_tokens_after_padding == num_reqs_padded * uniform_prefill_len
+            query_start_loc_np[: num_reqs_padded + 1] = (
+                np.arange(num_reqs_padded + 1, dtype=np.int32) * uniform_prefill_len
+            )
+            query_start_loc_np[num_reqs_padded + 1 :] = num_tokens_after_padding
+            async_tensor_h2d(
+                num_scheduled_tokens_np,
+                out=self.input_buffers.valid_query_lens[:num_reqs],
+            )
+            if num_reqs < num_reqs_padded:
+                tail_start = num_reqs * uniform_prefill_len
+                self.input_buffers.input_ids[
+                    tail_start:num_tokens_after_padding
+                ].zero_()
+                self.input_buffers.positions[
+                    tail_start:num_tokens_after_padding
+                ].zero_()
+            valid_query_lens = self.input_buffers.valid_query_lens[:num_reqs_padded]
+        else:
+            query_start_loc_np[0] = 0
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+            # Pad for full CUDA graph mode.
+            # Some attention backends like FA3 require query_start_loc to be non-decreasing.
+            query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
         async_tensor_h2d(query_start_loc_np, out=query_start_loc)
         if adaptive_verification is not None:
@@ -1684,7 +1805,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.all_token_ids.gpu,
                 self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
+                valid_query_lens=valid_query_lens,
             )
+        if is_padded_prefill and num_reqs < num_reqs_padded:
+            assert uniform_prefill_len is not None
+            self.input_buffers.input_ids[
+                num_reqs * uniform_prefill_len : num_tokens_after_padding
+            ].zero_()
 
         # Prepare positions and seq_lens.
         prepare_pos_seq_lens(
@@ -1693,8 +1820,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.num_computed_tokens.gpu,
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
+            valid_query_lens=(
+                self.input_buffers.valid_query_lens if is_padded_prefill else None
+            ),
+            logical_seq_lens=(
+                self.input_buffers.logical_seq_lens if is_padded_prefill else None
+            ),
+            num_reqs_padded=num_reqs_padded if is_padded_prefill else 0,
+            uniform_query_len=uniform_prefill_len or 0,
+            is_padding=(
+                self.input_buffers.is_padding if is_padded_prefill else None
+            ),
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        if is_padded_prefill:
+            logical_seq_lens = self.input_buffers.logical_seq_lens[:num_reqs_padded]
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
@@ -1703,16 +1843,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             idx_mapping,
             self.req_states.last_sampled_tokens,
             query_start_loc,
-            seq_lens,
+            logical_seq_lens if logical_seq_lens is not None else seq_lens,
             self.req_states.prefill_len.gpu,
             self.req_states.draft_tokens,
             cu_num_logits,
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
+            valid_query_lens=valid_query_lens,
         )
 
         fast_prefill = None
-        if self.fast_prefill is not None:
+        if self.fast_prefill is not None and not is_padded_prefill:
             fast_prefill = self.fast_prefill.prepare(
                 logits_indices,
                 num_reqs,
@@ -1725,11 +1866,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # CPU upper bound on seq_lens; padded entries left at zero.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
-        np.add(
-            num_computed_tokens_np,
-            num_scheduled_tokens_upper_bound,
-            out=seq_lens_cpu_upper_bound_np[:num_reqs],
-        )
+        if is_padded_prefill:
+            assert uniform_prefill_len is not None
+            np.add(
+                num_computed_tokens_np,
+                uniform_prefill_len,
+                out=seq_lens_cpu_upper_bound_np[:num_reqs],
+            )
+            seq_lens_cpu_upper_bound_np[num_reqs:] = uniform_prefill_len
+        else:
+            np.add(
+                num_computed_tokens_np,
+                num_scheduled_tokens_upper_bound,
+                out=seq_lens_cpu_upper_bound_np[:num_reqs],
+            )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
         prompt_lens = None
@@ -1774,10 +1924,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
             max_query_len=(
-                int(num_scheduled_tokens_upper_bound.max())
+                uniform_prefill_len
+                if is_padded_prefill
+                else int(num_scheduled_tokens_upper_bound.max())
                 if adaptive_verification is not None
                 else None
             ),
+            valid_query_lens=valid_query_lens,
+            logical_seq_lens=logical_seq_lens,
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
             ),
@@ -1797,6 +1951,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
             num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            zero_tail=input_batch.valid_query_lens is not None,
         )
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
@@ -1805,6 +1960,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
             input_batch.positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
+            valid_query_lens=input_batch.valid_query_lens,
+            num_computed_tokens=self.req_states.num_computed_tokens.gpu,
         )
         return block_tables, slot_mappings
 
@@ -1924,6 +2081,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc: torch.Tensor | None = None,
         # Drafts received from the last PP rank (non-last ranks only).
         draft_tokens: torch.Tensor | None = None,
+        valid_query_lens: torch.Tensor | None = None,
     ) -> None:
         # Update the number of computed tokens.
         output_bin_counts = None
@@ -1944,6 +2102,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.total_len.gpu,
                 draft_tokens,
                 self.req_states.draft_tokens,
+                valid_query_lens=valid_query_lens,
             )
 
         self.model_state.postprocess_state(
@@ -2033,6 +2192,82 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        is_pure_prefill = False
+        prefill_max_query_len = 0
+        prefill_max_computed_tokens = 0
+        if (
+            not dummy_run
+            and not is_profile
+            and not skip_compiled
+            and batch_req_state is not None
+            and self.compilation_config.prefill_full_cudagraph_capture_shapes
+            and self.dp_size == 1
+            and not self.use_pp
+            and self.pcp_manager is None
+            and self.dcp_size == 1
+            and not self.is_pooling_model
+            and not self.is_encoder_decoder
+            and self.speculator is None
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and not scheduler_output.mamba_prefill_checkpoints
+            and not batch_req_state.decode_graph_eligible
+            and bool(batch_req_state.is_prefilling_np.all())
+        ):
+            has_prompt_logprobs = self.prompt_logprobs_worker is not None and (
+                bool(
+                    self.prompt_logprobs_worker.uses_prompt_logprobs[
+                        batch_req_state.idx_mapping_np
+                    ].any()
+                )
+                or any(
+                    req_id in self.prompt_logprobs_worker.token_id_scores
+                    for req_id in batch_req_state.req_ids
+                )
+            )
+            has_mm_or_embeds = bool(scheduler_output.scheduled_encoder_inputs)
+            if not has_mm_or_embeds and self.encoder_cache is not None:
+                has_mm_or_embeds = any(
+                    bool(self.encoder_cache.mm_features.get(req_id))
+                    for req_id in batch_req_state.req_ids
+                )
+            if (
+                not has_mm_or_embeds
+                and (
+                    prompt_embeds_state := getattr(
+                        self.model_state, "prompt_embeds_state", None
+                    )
+                )
+                is not None
+            ):
+                has_mm_or_embeds = any(
+                    req_id in prompt_embeds_state.tensors
+                    for req_id in batch_req_state.req_ids
+                )
+            if (
+                not has_mm_or_embeds
+                and (
+                    mm_prefix_ranges := getattr(
+                        self.model_state, "mm_prefix_ranges", None
+                    )
+                )
+                is not None
+            ):
+                has_mm_or_embeds = any(
+                    bool(mm_prefix_ranges.get(req_id))
+                    for req_id in batch_req_state.req_ids
+                )
+            if not has_prompt_logprobs and not has_mm_or_embeds:
+                is_pure_prefill = True
+                prefill_max_query_len = int(
+                    batch_req_state.num_scheduled_tokens.max()
+                )
+                prefill_max_computed_tokens = int(
+                    self.req_states.num_computed_tokens_np[
+                        batch_req_state.idx_mapping_np
+                    ].max()
+                )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2049,6 +2284,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            is_pure_prefill=is_pure_prefill,
+            prefill_max_query_len=prefill_max_query_len,
+            prefill_max_computed_tokens=prefill_max_computed_tokens,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2563,6 +2801,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
+            valid_query_lens=input_batch.valid_query_lens,
         )
 
         if self.speculator is not None:
@@ -2707,6 +2946,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             self.req_states.num_computed_tokens.gpu,
             input_batch.query_start_loc,
+            valid_query_lens=input_batch.valid_query_lens,
         )
 
     def shutdown(self) -> None:

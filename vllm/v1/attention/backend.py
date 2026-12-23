@@ -510,6 +510,16 @@ class CommonAttentionMetadata:
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 
+    valid_query_lens: torch.Tensor | None = None
+    """(num_reqs,) int32 GPU tensor of valid (unpadded) query token counts per
+    request when replaying a padded pure-prefill FULL CUDA graph (0 for padded
+    requests). `None` on all other paths."""
+
+    logical_seq_lens: torch.Tensor | None = None
+    """(num_reqs,) int32 GPU tensor of logical (unpadded) sequence lengths
+    (`num_computed + valid_query_len`) when replaying a padded pure-prefill
+    FULL CUDA graph. `None` on all other paths."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -630,6 +640,12 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     ) -> AttentionCGSupport:
         """Get the cudagraph support level of this builder class."""
         return cls._cudagraph_support
+
+    def supports_padded_prefill_cudagraph(self) -> bool:
+        """Whether this builder instance can capture and replay padded
+        rectangular `(num_reqs, uniform_query_len)` pure-prefill FULL CUDA
+        graphs using `CommonAttentionMetadata.valid_query_lens`."""
+        return False
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(

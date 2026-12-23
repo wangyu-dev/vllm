@@ -799,6 +799,21 @@ class CompilationConfig:
     see `decode_cudagraph_capture_request_sizes`. `[]` captures none, and sizes
     above `max_num_batched_tokens` are dropped. None (default): the token-count
     grid up to `max_prefill_cudagraph_capture_tokens`."""
+    prefill_full_cudagraph_capture_shapes: list[tuple[int, int]] | None = None
+    """Optional `(num_reqs, uniform_query_len)` shapes for padded pure-prefill
+    FULL CUDA graphs. When set (non-empty), vLLM validates that every attention
+    backend supports padded prefill FULL CUDA graphs, captures a FULL CUDA
+    graph per valid `(R, L)` shape (with `R * L <= max_num_batched_tokens` and
+    `L <= max_model_len`), and dispatches pure-prefill batches to the smallest
+    covering shape whose token utilization meets
+    `prefill_full_cudagraph_min_utilization`."""
+    prefill_full_cudagraph_min_utilization: float = Field(
+        default=0.5, ge=0.0, le=1.0
+    )
+    """Minimum `num_tokens / (R * L)` ratio required to dispatch a pure-prefill
+    batch to a padded prefill FULL CUDA graph shape `(R, L)`. Batches below
+    this threshold fall back to PIECEWISE/eager execution to avoid excessive
+    padding compute."""
     max_prefill_cudagraph_capture_tokens: int | None = Field(default=None, ge=0)
     """Largest token count of a prefill CUDA graph. None (default): 8192 on SM100
     GPUs, otherwise the platform's default `max_cudagraph_capture_size`; at most

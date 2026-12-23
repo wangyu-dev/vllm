@@ -102,7 +102,11 @@ def chunk_fwd_o_cdna3(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), num_chunks, num_batch_heads)
 
-    return grid, dict(T=T, H=H, Hg=Hg, K=K, V=V, BT=BT, **launch), o
+    return (
+        grid,
+        dict(valid_query_lens=None, T=T, H=H, Hg=Hg, K=K, V=V, BT=BT, **launch),
+        o,
+    )
 
 
 _WU_CDNA3 = (

@@ -37,6 +37,13 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        # Rectangular padded-prefill FULL CUDA graph buffers.
+        self.valid_query_lens = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self.logical_seq_lens = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
 
 
 @dataclass(slots=True)
@@ -136,6 +143,14 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # Rectangular padded-prefill FULL CUDA graph metadata.
+    # [num_reqs_after_padding] valid (unpadded) query token count per row;
+    # 0 for padded rows. None outside padded-prefill FULL CUDA graph batches.
+    valid_query_lens: torch.Tensor | None = None
+    # [num_reqs_after_padding] num_computed + valid_query_lens for real rows;
+    # 0 for padded rows. None outside padded-prefill FULL CUDA graph batches.
+    logical_seq_lens: torch.Tensor | None = None
+
     @classmethod
     def make_dummy(
         cls,
@@ -147,11 +162,17 @@ class InputBatch:
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
         num_reqs_after_padding: int | None = None,
+        is_padded_prefill: bool = False,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
         num_reqs_after_padding = max(num_reqs, num_reqs_after_padding or 0)
         num_tokens_after_padding = num_tokens
+        if is_padded_prefill:
+            is_prefill = True
+            assert uniform_token_count is not None
+            assert num_tokens == num_reqs_after_padding * uniform_token_count
+            max_query_len = uniform_token_count
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
             num_reqs = min(num_reqs, num_tokens // uniform_token_count)
@@ -228,6 +249,17 @@ class InputBatch:
             has_prefill = False
             decode_graph_eligible = True
 
+        valid_query_lens: torch.Tensor | None = None
+        logical_seq_lens: torch.Tensor | None = None
+        if is_padded_prefill:
+            assert uniform_token_count is not None
+            input_buffers.valid_query_lens[:num_reqs] = uniform_token_count
+            input_buffers.valid_query_lens[num_reqs:] = 0
+            input_buffers.logical_seq_lens[:num_reqs] = uniform_token_count
+            input_buffers.logical_seq_lens[num_reqs:] = 0
+            valid_query_lens = input_buffers.valid_query_lens[:num_reqs_after_padding]
+            logical_seq_lens = input_buffers.logical_seq_lens[:num_reqs_after_padding]
+
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -262,6 +294,8 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            valid_query_lens=valid_query_lens,
+            logical_seq_lens=logical_seq_lens,
         )
 
 
@@ -289,6 +323,8 @@ def set_dummy_context(
     # Decode-like shape: each request continues after context_len
     # already-computed tokens.
     input_batch.seq_lens[:num_reqs] += context_len
+    if input_batch.logical_seq_lens is not None:
+        input_batch.logical_seq_lens[:num_reqs] += context_len
     input_batch.seq_lens_cpu_upper_bound[:num_reqs] += context_len
     input_batch.num_computed_tokens_np.fill(context_len)
     input_batch.num_computed_prefill_tokens_np.fill(context_len)
@@ -325,12 +361,14 @@ def _prepare_prefill_inputs_kernel(
     num_lookahead,
     idx_mapping_ptr,
     query_start_loc_ptr,
+    valid_query_lens_ptr,
     all_token_ids_ptr,
     all_token_ids_stride,
     prefill_lens_ptr,
     num_computed_tokens_ptr,
     BLOCK_SIZE: tl.constexpr,
     LOOKAHEAD_BLOCK: tl.constexpr,
+    HAS_VALID_QUERY_LENS: tl.constexpr = False,
 ):
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
@@ -343,17 +381,22 @@ def _prepare_prefill_inputs_kernel(
     query_start = tl.load(query_start_loc_ptr + batch_idx)
     query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
     query_len = query_end - query_start
+    if HAS_VALID_QUERY_LENS:
+        valid_len = tl.load(valid_query_lens_ptr + batch_idx)
+    else:
+        valid_len = query_len
 
     request_ptr = all_token_ids_ptr + req_state_idx * all_token_ids_stride
     for i in range(0, query_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < query_len
-        tokens = tl.load(request_ptr + num_computed + block, mask=mask)
-        tl.store(input_ids_ptr + query_start + block, tokens, mask=mask)
+        load_mask = block < valid_len
+        store_mask = block < query_len
+        tokens = tl.load(request_ptr + num_computed + block, mask=load_mask, other=0)
+        tl.store(input_ids_ptr + query_start + block, tokens, mask=store_mask)
 
     # Store the next num_lookahead prefill tokens.
     lookahead = tl.arange(0, LOOKAHEAD_BLOCK)
-    pos = num_computed + query_len + lookahead
+    pos = num_computed + valid_len + lookahead
     in_lookahead = lookahead < num_lookahead
     tokens = tl.load(
         request_ptr + pos, mask=in_lookahead & (pos < prefill_len), other=0
@@ -375,6 +418,7 @@ def prepare_prefill_inputs(
     all_token_ids: torch.Tensor,
     prefill_len: torch.Tensor,
     num_computed_tokens: torch.Tensor,
+    valid_query_lens: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     num_lookahead = next_prefill_tokens.shape[0]
@@ -385,12 +429,14 @@ def prepare_prefill_inputs(
         num_lookahead,
         idx_mapping,
         query_start_loc,
+        valid_query_lens if valid_query_lens is not None else query_start_loc,
         all_token_ids,
         all_token_ids.stride(0),
         prefill_len,
         num_computed_tokens,
         BLOCK_SIZE=1024,
         LOOKAHEAD_BLOCK=triton.next_power_of_2(num_lookahead),
+        HAS_VALID_QUERY_LENS=valid_query_lens is not None,
     )
 
 
@@ -398,11 +444,18 @@ def prepare_prefill_inputs(
 def _prepare_pos_seq_lens_kernel(
     pos_ptr,
     seq_lens_ptr,
+    logical_seq_lens_ptr,
+    valid_query_lens_ptr,
+    is_padding_ptr,
     idx_mapping_ptr,
     query_start_loc_ptr,
     num_computed_tokens_ptr,
     max_num_reqs,
+    num_reqs_padded,
+    uniform_query_len,
     BLOCK_SIZE: tl.constexpr,
+    HAS_VALID_QUERY_LENS: tl.constexpr = False,
+    WRITE_IS_PADDING: tl.constexpr = False,
 ):
     req_id = tl.program_id(0)
     num_reqs = tl.num_programs(0) - 1
@@ -411,7 +464,22 @@ def _prepare_pos_seq_lens_kernel(
         for i in tl.range(num_reqs, max_num_reqs, BLOCK_SIZE):
             block = i + tl.arange(0, BLOCK_SIZE)
             mask = block < max_num_reqs
-            tl.store(seq_lens_ptr + block, 0, mask=mask)
+            if HAS_VALID_QUERY_LENS:
+                pad_seq_len = tl.where(block < num_reqs_padded, uniform_query_len, 0)
+                tl.store(seq_lens_ptr + block, pad_seq_len, mask=mask)
+                tl.store(logical_seq_lens_ptr + block, 0, mask=mask)
+                tl.store(valid_query_lens_ptr + block, 0, mask=mask)
+            else:
+                tl.store(seq_lens_ptr + block, 0, mask=mask)
+        if HAS_VALID_QUERY_LENS and num_reqs_padded > num_reqs:
+            pad_tok_start = num_reqs * uniform_query_len
+            pad_tok_end = num_reqs_padded * uniform_query_len
+            for i in tl.range(pad_tok_start, pad_tok_end, BLOCK_SIZE):
+                tok = i + tl.arange(0, BLOCK_SIZE)
+                tok_mask = tok < pad_tok_end
+                tl.store(pos_ptr + tok, 0, mask=tok_mask)
+                if WRITE_IS_PADDING:
+                    tl.store(is_padding_ptr + tok, True, mask=tok_mask)
         return
 
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -423,11 +491,23 @@ def _prepare_pos_seq_lens_kernel(
 
     seq_len = num_computed_tokens + query_len
     tl.store(seq_lens_ptr + req_id, seq_len)
+    if HAS_VALID_QUERY_LENS:
+        valid_len = tl.load(valid_query_lens_ptr + req_id)
+        tl.store(logical_seq_lens_ptr + req_id, num_computed_tokens + valid_len)
 
     for i in tl.range(0, query_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < query_len
-        pos = num_computed_tokens + block
+        if HAS_VALID_QUERY_LENS:
+            pos = tl.where(block < valid_len, num_computed_tokens + block, 0)
+            if WRITE_IS_PADDING:
+                tl.store(
+                    is_padding_ptr + start + block,
+                    block >= valid_len,
+                    mask=mask,
+                )
+        else:
+            pos = num_computed_tokens + block
         tl.store(pos_ptr + start + block, pos, mask=mask)
 
 
@@ -437,18 +517,34 @@ def prepare_pos_seq_lens(
     num_computed_tokens: torch.Tensor,
     pos: torch.Tensor,
     seq_lens: torch.Tensor,
+    valid_query_lens: torch.Tensor | None = None,
+    logical_seq_lens: torch.Tensor | None = None,
+    num_reqs_padded: int = 0,
+    uniform_query_len: int = 0,
+    is_padding: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
+    has_valid = valid_query_lens is not None
+    if has_valid:
+        assert logical_seq_lens is not None
+    write_is_padding = has_valid and is_padding is not None
     # NOTE(woosuk): We do +1 because the last thread block is used
     # to pad unused seq_lens as 0 for full CUDA graphs.
     _prepare_pos_seq_lens_kernel[(num_reqs + 1,)](
         pos,
         seq_lens,
+        logical_seq_lens if logical_seq_lens is not None else seq_lens,
+        valid_query_lens if valid_query_lens is not None else seq_lens,
+        is_padding if is_padding is not None else seq_lens,
         idx_mapping,
         query_start_loc,
         num_computed_tokens,
         seq_lens.shape[0],
+        num_reqs_padded,
+        uniform_query_len,
         BLOCK_SIZE=1024,
+        HAS_VALID_QUERY_LENS=has_valid,
+        WRITE_IS_PADDING=write_is_padding,
     )
 
 
@@ -458,6 +554,7 @@ def _combine_sampled_and_draft_tokens_kernel(
     idx_mapping_ptr,
     last_sampled_tokens_ptr,
     query_start_loc_ptr,
+    valid_query_lens_ptr,
     seq_lens_ptr,
     prefill_len_ptr,
     draft_tokens_ptr,
@@ -466,6 +563,7 @@ def _combine_sampled_and_draft_tokens_kernel(
     logits_indices_ptr,
     BLOCK_SIZE: tl.constexpr,
     NUM_NEW_SAMPLED_TOKENS: tl.constexpr = 1,
+    HAS_VALID_QUERY_LENS: tl.constexpr = False,
 ):
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
@@ -478,7 +576,12 @@ def _combine_sampled_and_draft_tokens_kernel(
 
     # Compute the logits indices.
     block = tl.arange(0, BLOCK_SIZE)
-    query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
+    if HAS_VALID_QUERY_LENS:
+        query_start = tl.load(query_start_loc_ptr + batch_idx)
+        valid_len = tl.load(valid_query_lens_ptr + batch_idx)
+        query_end = query_start + valid_len
+    else:
+        query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
     logits_start = query_end - num_logits
     tl.store(
         logits_indices_ptr + cu_num_logits_start + block,
@@ -524,6 +627,7 @@ def combine_sampled_and_draft_tokens(
     cu_num_logits: torch.Tensor,
     num_logits: int,
     num_new_sampled_tokens: int = 1,  # excl accepted draft tokens, a.k.a bonus tokens
+    valid_query_lens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert num_new_sampled_tokens in (0, 1), (
         f"num_new_sampled_tokens must be 0 or 1, got {num_new_sampled_tokens}"
@@ -538,6 +642,7 @@ def combine_sampled_and_draft_tokens(
         idx_mapping,
         last_sampled_tokens,
         query_start_loc,
+        valid_query_lens if valid_query_lens is not None else query_start_loc,
         seq_lens,
         prefill_len,
         draft_tokens,
@@ -545,6 +650,7 @@ def combine_sampled_and_draft_tokens(
         cu_num_logits,
         logits_indices,
         NUM_NEW_SAMPLED_TOKENS=num_new_sampled_tokens,
+        HAS_VALID_QUERY_LENS=valid_query_lens is not None,
         # NOTE(woosuk): Add num_new_sampled_tokens to ensure the block covers the
         # last sampled token in addition to all draft tokens.
         BLOCK_SIZE=triton.next_power_of_2(
@@ -619,12 +725,14 @@ def _post_update_kernel(
     num_sampled_ptr,
     num_rejected_ptr,
     query_start_loc_ptr,
+    valid_query_lens_ptr,
     all_token_ids_ptr,
     all_token_ids_stride,
     total_len_ptr,
     draft_tokens_ptr,
     draft_tokens_out_ptr,
     num_draft_tokens,
+    HAS_VALID_QUERY_LENS: tl.constexpr = False,
 ):
     req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -666,6 +774,8 @@ def _post_update_kernel(
 
     if query_start_loc_ptr is None:
         query_len = 0
+    elif HAS_VALID_QUERY_LENS:
+        query_len = tl.load(valid_query_lens_ptr + req_id)
     else:
         query_start = tl.load(query_start_loc_ptr + req_id)
         query_end = tl.load(query_start_loc_ptr + req_id + 1)
@@ -703,6 +813,8 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+    # [num_reqs_after_padding] valid (unpadded) query token counts
+    valid_query_lens: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     if draft_tokens is not None:
@@ -721,12 +833,14 @@ def post_update(
         num_sampled,
         num_rejected,
         query_start_loc,
+        valid_query_lens if valid_query_lens is not None else num_sampled,
         all_token_ids,
         all_token_ids.stride(0),
         total_len,
         draft_tokens,
         draft_tokens_out,
         draft_tokens.shape[1] if draft_tokens is not None else 0,
+        HAS_VALID_QUERY_LENS=valid_query_lens is not None,
         num_warps=1,
     )
 
@@ -736,11 +850,16 @@ def _post_update_num_computed_tokens_kernel(
     idx_mapping_ptr,
     num_computed_tokens_ptr,
     query_start_loc_ptr,
+    valid_query_lens_ptr,
+    HAS_VALID_QUERY_LENS: tl.constexpr = False,
 ):
     batch_id = tl.program_id(0)
-    query_start = tl.load(query_start_loc_ptr + batch_id)
-    query_end = tl.load(query_start_loc_ptr + batch_id + 1)
-    query_len = query_end - query_start
+    if HAS_VALID_QUERY_LENS:
+        query_len = tl.load(valid_query_lens_ptr + batch_id)
+    else:
+        query_start = tl.load(query_start_loc_ptr + batch_id)
+        query_end = tl.load(query_start_loc_ptr + batch_id + 1)
+        query_len = query_end - query_start
 
     req_state_idx = tl.load(idx_mapping_ptr + batch_id)
     num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
@@ -754,12 +873,16 @@ def post_update_num_computed_tokens(
     num_computed_tokens: torch.Tensor,
     # [num_reqs + 1]
     query_start_loc: torch.Tensor,
+    # [num_reqs_after_padding]
+    valid_query_lens: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     _post_update_num_computed_tokens_kernel[(num_reqs,)](
         idx_mapping,
         num_computed_tokens,
         query_start_loc,
+        valid_query_lens if valid_query_lens is not None else query_start_loc,
+        HAS_VALID_QUERY_LENS=valid_query_lens is not None,
     )
 
 

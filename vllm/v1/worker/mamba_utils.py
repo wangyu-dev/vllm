@@ -526,6 +526,8 @@ def preprocess_mamba_align_fused_kernel(
     BLOCK_SIZE: tl.constexpr,
     MAMBA_BLOCK_SIZE: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
+    valid_query_lens_ptr=None,
+    HAS_VALID_QUERY_LENS: tl.constexpr = False,
 ):
     """Fused align preprocess: emit the pre-copy src column/offset AND advance
     state_idx in a single launch (V2 align).
@@ -557,9 +559,13 @@ def preprocess_mamba_align_fused_kernel(
     tl.store(src_off_ptr + req_indices, src_off, mask=mask)
 
     num_computed = tl.load(num_computed_tokens_ptr + req_indices, mask=mask, other=0)
-    query_start = tl.load(query_start_loc_ptr + offsets, mask=mask, other=0)
-    query_end = tl.load(query_start_loc_ptr + offsets + 1, mask=mask, other=0)
-    computed_after = num_computed + query_end - query_start
+    if HAS_VALID_QUERY_LENS:
+        query_len = tl.load(valid_query_lens_ptr + offsets, mask=mask, other=0)
+    else:
+        query_start = tl.load(query_start_loc_ptr + offsets, mask=mask, other=0)
+        query_end = tl.load(query_start_loc_ptr + offsets + 1, mask=mask, other=0)
+        query_len = query_end - query_start
+    computed_after = num_computed + query_len
     new_state_idx = (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
     should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
