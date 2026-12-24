@@ -1190,3 +1190,226 @@ def test_flash_attn_max_num_splits_with_valid_query_lens() -> None:
     )
     meta_no_pad = builder.build(0, common_meta_no_pad)
     assert meta_no_pad.max_num_splits == 0
+
+
+def test_gdn_builder_flashinfer_output_state_indices_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from vllm.v1.attention.backends import gdn_attn
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+
+    # Test signature helper directly with old vs new flashinfer signatures.
+    fake_fi = types.ModuleType("flashinfer")
+    fake_gp = types.ModuleType("flashinfer.gdn_prefill")
+
+    def old_chunk_gdn(q, k, v, g, beta, state_indices=None):
+        return q
+
+    fake_gp.chunk_gated_delta_rule = old_chunk_gdn  # type: ignore[attr-defined]
+    fake_fi.gdn_prefill = fake_gp  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.gdn_prefill", fake_gp)
+    assert gdn_attn._flashinfer_gdn_supports_output_state_indices() is False
+
+    def new_chunk_gdn(
+        q, k, v, g, beta, state_indices=None, output_state_indices=None
+    ):
+        return q
+
+    fake_gp.chunk_gated_delta_rule = new_chunk_gdn  # type: ignore[attr-defined]
+    assert gdn_attn._flashinfer_gdn_supports_output_state_indices() is True
+
+    # Test builder gating with monkeypatched helper.
+    builder = object.__new__(GDNAttentionMetadataBuilder)
+    builder.gdn_prefill_backend = "flashinfer"
+    builder.use_replayssm = False
+    builder._fi_gdn_padded_prefill_supported = None
+    monkeypatch.setattr(
+        gdn_attn, "_flashinfer_gdn_supports_output_state_indices", lambda: False
+    )
+    assert builder.supports_padded_prefill_cudagraph() is False
+
+    builder._fi_gdn_padded_prefill_supported = None
+    monkeypatch.setattr(
+        gdn_attn, "_flashinfer_gdn_supports_output_state_indices", lambda: True
+    )
+    assert builder.supports_padded_prefill_cudagraph() is True
+
+    # Triton backend does not depend on flashinfer signature.
+    builder.gdn_prefill_backend = "triton"
+    builder._fi_gdn_padded_prefill_supported = None
+    monkeypatch.setattr(
+        gdn_attn, "_flashinfer_gdn_supports_output_state_indices", lambda: False
+    )
+    assert builder.supports_padded_prefill_cudagraph() is True
+
+
+def test_worker_wake_up_zeros_null_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker import gpu_worker
+
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(gpu_worker, "_bound_model_loader", lambda _runner: None)
+
+    zero_calls: list[bool] = []
+    sync_calls: list[bool] = []
+    worker = object.__new__(gpu_worker.Worker)
+    worker._sleep_mode_backend = SimpleNamespace(resume=lambda tags: None)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
+    )
+    worker.compilation_config = SimpleNamespace(
+        prefill_full_cudagraph_capture_shapes=[(1, 64)]
+    )
+    worker.model_runner = SimpleNamespace(
+        extensible_kv_cache=None,
+        attn_groups=[["group0"]],
+        _zero_null_blocks=lambda: zero_calls.append(True),
+    )
+    worker.synchronize_device = lambda: sync_calls.append(True)
+
+    # tags=None wakes KV cache -> must zero null blocks.
+    worker.wake_up(None)
+    assert len(zero_calls) == 1
+    assert len(sync_calls) == 1
+
+    # tags=["kv_cache"] wakes KV cache -> must zero null blocks.
+    worker.wake_up(["kv_cache"])
+    assert len(zero_calls) == 2
+
+    # tags=["weights"] does not wake KV cache -> skip zeroing.
+    worker.wake_up(["weights"])
+    assert len(zero_calls) == 2
+
+    # Empty capture shapes -> skip zeroing.
+    worker.compilation_config = SimpleNamespace(
+        prefill_full_cudagraph_capture_shapes=None
+    )
+    worker.wake_up(None)
+    assert len(zero_calls) == 2
+
+
+def test_prepare_pos_seq_lens_populates_is_padding_for_padded_prefill() -> None:
+    device = torch.device("cuda")
+    num_reqs_padded = 4
+    uniform_query_len = 8
+    total_tokens = num_reqs_padded * uniform_query_len
+
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    query_start_loc = torch.tensor([0, 8, 16, 24, 32], dtype=torch.int32, device=device)
+    num_computed_tokens = torch.tensor([10, 4], dtype=torch.int32, device=device)
+    pos = torch.full((total_tokens,), -1, dtype=torch.int64, device=device)
+    seq_lens = torch.full((6,), -1, dtype=torch.int32, device=device)
+    logical_seq_lens = torch.full((6,), -1, dtype=torch.int32, device=device)
+    valid_query_lens = torch.tensor([5, 8, 99, 99, 99, 99], dtype=torch.int32, device=device)
+    is_padding = torch.zeros((total_tokens,), dtype=torch.bool, device=device)
+
+    prepare_pos_seq_lens(
+        idx_mapping=idx_mapping,
+        query_start_loc=query_start_loc,
+        num_computed_tokens=num_computed_tokens,
+        pos=pos,
+        seq_lens=seq_lens,
+        valid_query_lens=valid_query_lens,
+        logical_seq_lens=logical_seq_lens,
+        num_reqs_padded=num_reqs_padded,
+        uniform_query_len=uniform_query_len,
+        is_padding=is_padding,
+    )
+
+    expected_is_padding = torch.tensor(
+        # req 0: 5 valid + 3 pad
+        [False] * 5 + [True] * 3
+        # req 1: 8 valid + 0 pad
+        + [False] * 8
+        # padded req 2 & req 3: all pad
+        + [True] * 16,
+        dtype=torch.bool,
+        device=device,
+    )
+    assert torch.equal(is_padding, expected_is_padding)
+
+
+def test_flash_attn_supports_padded_prefill_cudagraph_uniform_batch_and_subclass(
+    monkeypatch,
+) -> None:
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+
+    class _SubBuilder(FlashAttentionMetadataBuilder):
+        pass
+
+    def _make_builder(cls):
+        builder = object.__new__(cls)
+        builder.vllm_config = None
+        builder.kv_cache_spec = None
+        builder.dcp_world_size = 1
+        builder.use_doc_segments = False
+        builder.mm_prefix_query_ranges_gpu = None
+        return builder
+
+    builder = _make_builder(FlashAttentionMetadataBuilder)
+    for cg_support, expected in [
+        (AttentionCGSupport.ALWAYS, True),
+        (AttentionCGSupport.UNIFORM_BATCH, True),
+        (AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, False),
+        (AttentionCGSupport.NEVER, False),
+    ]:
+        monkeypatch.setattr(
+            FlashAttentionMetadataBuilder, "_cudagraph_support", cg_support
+        )
+        assert builder.supports_padded_prefill_cudagraph() is expected
+
+    monkeypatch.setattr(
+        FlashAttentionMetadataBuilder, "_cudagraph_support", AttentionCGSupport.ALWAYS
+    )
+    assert _make_builder(_SubBuilder).supports_padded_prefill_cudagraph() is False
+
+
+def test_causal_conv1d_fn_zeros_output_for_null_block(monkeypatch) -> None:
+    from vllm.model_executor.layers.mamba.ops import causal_conv1d as cc1d
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    dim = 128
+    width = 4
+    seq_len = 16
+    num_seqs = 2
+
+    x = torch.randn((num_seqs * seq_len, dim), device=device, dtype=dtype).transpose(
+        0, 1
+    )
+    weight = torch.randn((dim, width), device=device, dtype=dtype)
+    bias = torch.randn((dim,), device=device, dtype=dtype)
+    conv_states = torch.zeros((4, dim, width - 1), device=device, dtype=dtype)
+    query_start_loc = torch.tensor(
+        [0, seq_len, 2 * seq_len], device=device, dtype=torch.int32
+    )
+    # Sequence 0 uses the null block (0); sequence 1 uses a valid state slot (2).
+    cache_indices = torch.tensor([0, 2], device=device, dtype=torch.int32)
+    has_initial_state = torch.tensor([False, False], device=device, dtype=torch.bool)
+
+    # Force `torch.empty_like` inside `causal_conv1d_fn` to return NaN-filled memory
+    # to simulate stale CUDA graph memory pool buffers.
+    def _nan_empty_like(t: torch.Tensor) -> torch.Tensor:
+        return torch.full_like(t, float("nan"))
+
+    monkeypatch.setattr(cc1d.torch, "empty_like", _nan_empty_like)
+
+    out = cc1d.causal_conv1d_fn(
+        x=x,
+        weight=weight,
+        bias=bias,
+        conv_states=conv_states,
+        query_start_loc=query_start_loc,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+    )
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[:, :seq_len], torch.zeros_like(out[:, :seq_len]))
+    assert torch.equal(conv_states[0], torch.zeros_like(conv_states[0]))
+    assert out[:, seq_len:].abs().sum().item() > 0

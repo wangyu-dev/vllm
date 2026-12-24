@@ -726,12 +726,17 @@ def warmup_padded_prefill_cudagraph_kernels(
     if not valid_descs:
         return
     warmup_descs = []
-    single_req_desc = next((d for d in valid_descs if d.num_reqs == 1), None)
-    if single_req_desc is not None:
-        warmup_descs.append(single_req_desc)
-    multi_req_desc = next((d for d in valid_descs if d.num_reqs > 1), None)
-    if multi_req_desc is not None:
-        warmup_descs.append(multi_req_desc)
+    seen_classes: set[tuple[bool, bool, bool]] = set()
+    for desc in valid_descs:
+        assert desc.num_reqs is not None and desc.uniform_token_count is not None
+        cls_key = (
+            desc.num_reqs == 1,
+            desc.num_reqs % 16 == 0,
+            desc.uniform_token_count % 16 == 0,
+        )
+        if cls_key not in seen_classes:
+            seen_classes.add(cls_key)
+            warmup_descs.append(desc)
     if not warmup_descs:
         warmup_descs.append(valid_descs[0])
 

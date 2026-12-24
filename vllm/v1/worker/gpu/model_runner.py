@@ -900,9 +900,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if any("GDN" in name for name, _ in unsupported):
                     hint = (
                         " For GDN models, set gdn_prefill_backend to "
-                        "'triton' or 'flashinfer' "
-                        "(with ReplaySSM disabled) to enable padded prefill "
-                        "FULL CUDA graphs."
+                        "'triton' or 'flashinfer' (with ReplaySSM disabled, "
+                        "and for 'flashinfer' a flashinfer version whose "
+                        "chunk_gated_delta_rule supports output_state_indices) "
+                        "to enable padded prefill FULL CUDA graphs."
                     )
                 if any("FlashInfer" in name for name, _ in unsupported):
                     hint += (

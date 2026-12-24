@@ -402,6 +402,13 @@ class Worker(WorkerBase):
             extensible_kv_cache.recommit()
         if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
+        if (
+            wake_kv_cache
+            and self.compilation_config.prefill_full_cudagraph_capture_shapes
+            and getattr(self.model_runner, "attn_groups", None)
+            and hasattr(self.model_runner, "_zero_null_blocks")
+        ):
+            self.model_runner._zero_null_blocks()
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             resume_device_comms()
 

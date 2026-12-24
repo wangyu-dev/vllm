@@ -440,7 +440,7 @@ def prepare_prefill_inputs(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_reqs_padded", "uniform_query_len"])
 def _prepare_pos_seq_lens_kernel(
     pos_ptr,
     seq_lens_ptr,

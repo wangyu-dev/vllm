@@ -112,7 +112,18 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
     if HAS_NULL_BLOCK:  # noqa
         if conv_states_input_coord == null_block_id:
-            # not processing as this is a null block (padding)
+            # Zero outputs for null-block padding sequences so downstream
+            # kernels (e.g. padded-prefill CUDA graph capture/replay) never
+            # read uninitialized memory from `torch.empty_like(x)`.
+            zero = tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty)
+            mask_feats = idx_feats < dim
+            for idx_token in range(segment_len):
+                o_ptrs = (
+                    o_ptr
+                    + (sequence_start_index + token_offset + idx_token) * stride_o_token
+                    + (idx_feats * stride_o_dim)
+                )
+                tl.store(o_ptrs, zero, mask=mask_feats)
             if launch_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
             return

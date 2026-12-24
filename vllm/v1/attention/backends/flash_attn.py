@@ -998,8 +998,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
     def supports_padded_prefill_cudagraph(self) -> bool:
         return (
-            self.get_cudagraph_support(self.vllm_config, self.kv_cache_spec)
-            == AttentionCGSupport.ALWAYS
+            type(self) is FlashAttentionMetadataBuilder
+            and self.get_cudagraph_support(self.vllm_config, self.kv_cache_spec)
+            in (
+                AttentionCGSupport.ALWAYS,
+                AttentionCGSupport.UNIFORM_BATCH,
+            )
             and self.dcp_world_size == 1
             and not self.use_doc_segments
             and self.mm_prefix_query_ranges_gpu is None

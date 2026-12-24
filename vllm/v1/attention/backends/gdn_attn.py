@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend for GatedDeltaNet attention."""
 
+import inspect
 import math
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -218,6 +219,16 @@ class GDNAttentionMetadata:
     token_chunk_offset_ptr: torch.Tensor | None = None
 
 
+def _flashinfer_gdn_supports_output_state_indices() -> bool:
+    try:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+        params = inspect.signature(chunk_gated_delta_rule).parameters
+    except Exception:
+        return False
+    return "state_indices" in params and "output_state_indices" in params
+
+
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -395,13 +406,22 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.prefill_has_initial_state_buf = torch.zeros(
             (prefill_max_reqs,), dtype=torch.bool, device=device
         )
+        self._fi_gdn_padded_prefill_supported: bool | None = None
 
     def supports_padded_prefill_cudagraph(self) -> bool:
-        return (
+        if not (
             type(self) is GDNAttentionMetadataBuilder
             and self.gdn_prefill_backend in ("triton", "flashinfer")
             and not self.use_replayssm
-        )
+        ):
+            return False
+        if self.gdn_prefill_backend == "flashinfer":
+            supported = getattr(self, "_fi_gdn_padded_prefill_supported", None)
+            if supported is None:
+                supported = _flashinfer_gdn_supports_output_state_indices()
+                self._fi_gdn_padded_prefill_supported = supported
+            return supported
+        return True
 
     def _get_or_create_prefill_cg_index_tables(
         self,
