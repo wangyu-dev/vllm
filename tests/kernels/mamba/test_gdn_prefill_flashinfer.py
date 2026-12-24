@@ -55,6 +55,7 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
     conv[NULL_BLOCK_ID] = float("nan")
     recurrent[NULL_BLOCK_ID] = float("nan")
     output = torch.empty(tokens, value_heads, dim, device=device, dtype=x.dtype)
+    is_sm90 = current_platform.is_device_capability(90)
 
     def forward(conv_state, ssm_state, out):
         out.zero_()
@@ -73,6 +74,11 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
             dim,
             output_g_exp=True,
         )
+        if is_sm90:
+            # The fused conv leaves the graph bucket's unused rows unwritten.
+            padding = (torch.arange(tokens, device=device) >= qsl[-1]).view(-1, 1, 1)
+            k.masked_fill_(padding, float("nan"))
+            v.masked_fill_(padding, float("nan"))
         fi_chunk_gated_delta_rule(
             q=q.unsqueeze(0),
             k=k.unsqueeze(0),
@@ -87,6 +93,7 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
             state_indices=torch.where(has_state, slots, -1),
             output_state_indices=slots.masked_fill(slots == NULL_BLOCK_ID, -1),
             output=out,
+            padded_varlen=True,
         )
 
     stream = torch.cuda.Stream()

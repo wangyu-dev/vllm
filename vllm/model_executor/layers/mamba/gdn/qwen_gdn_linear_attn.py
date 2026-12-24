@@ -589,11 +589,14 @@ def fi_chunk_gated_delta_rule(
     checkpoint_state_indices: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     output_state_indices: torch.Tensor | None = None,
+    padded_varlen: bool = False,
 ):
     """With `state_indices`, `initial_state` is the state pool: sequence `i`
     reads row `state_indices[i]` and writes its final state in place, to row
     `output_state_indices[i]` when given (then a read row of -1 is the zero
-    state)."""
+    state). Set `padded_varlen` when the QKV buffers span a graph bucket
+    and unused rows may be uninitialized.
+    """
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
     )
@@ -606,6 +609,19 @@ def fi_chunk_gated_delta_rule(
     q = q.squeeze(0).contiguous()
     k = k.squeeze(0).contiguous()
     v = v.squeeze(0).contiguous()
+
+    padding = None
+    if padded_varlen and current_platform.is_device_capability(90):
+        assert cu_seqlens is not None
+        padding = (
+            torch.arange(q.size(0), device=q.device, dtype=cu_seqlens.dtype)
+            >= cu_seqlens[-1]
+        ).view(-1, 1, 1)
+        # SM90 loads whole QKV tiles, including rows the fused conv did not
+        # write. A NaN in those rows can contaminate live outputs and state.
+        q.masked_fill_(padding, 0)
+        k.masked_fill_(padding, 0)
+        v.masked_fill_(padding, 0)
 
     g = g.squeeze(0).contiguous()
     beta = beta.squeeze(0).contiguous()
@@ -641,11 +657,11 @@ def fi_chunk_gated_delta_rule(
     # FlashInfer returns (output, state) when output_final_state=True,
     # or just output when output_final_state=False.
     # Unsqueeze back to 4D (1, L, H, D) to match fla output format
-    if output_final_state:
-        output, final_state = result
-        return output.unsqueeze(0), final_state
-    else:
-        return result.unsqueeze(0), None
+    output, final_state = result if output_final_state else (result, None)
+    if padding is not None:
+        # The final sequence's TMA store can write past cu_seqlens[-1].
+        output.masked_fill_(padding, 0)
+    return output.unsqueeze(0), final_state
 
 
 def _register_fla_prefill_warmup(vllm_config: VllmConfig) -> None:
@@ -3196,6 +3212,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_state_indices=None if plan is None else plan.slots,
             state_indices=read_indices,
             output_state_indices=write_indices,
+            padded_varlen=attn_metadata.unified_varlen_full_cg,
         )
         if use_cp:
             # The CP route writes every row in place, dummy rows included.
